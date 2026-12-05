@@ -82,9 +82,12 @@ public:
 
     // In-app settings panel (floating, centred, modal over the viewer).
     enum class SettingId { None, Panel, Close, LightTheme, ShowInfoBar, DockInfoBar, InfoBarFont,
-                           Playback, ResizeWindow, MaximizeFullscreen, SingleWindow, IncludeWebm, IncludeMp4, ConfirmDelete, WindowSize, WheelStep, DefaultViewer, EditIni };
+                           Playback, ResizeWindow, MaximizeFullscreen, SingleWindow, IncludeWebm, IncludeMp4, ConfirmDelete, WindowSize, WheelStep, DefaultViewer, EditIni, Help };
     struct SettingsHit { SettingId id = SettingId::None; int dir = 0; }; // dir: -1 / +1 on stepper arrows
-    void SetSettingsOpen(bool open) { m_settingsOpen = open; m_settingsHover = {}; }
+    void SetSettingsOpen(bool open) { m_settingsOpen = open; m_keyHelpOpen = false; m_settingsHover = {}; }
+    // Keyboard shortcuts page, opened from the settings panel's "?" button.
+    void SetKeyHelpOpen(bool open) { m_keyHelpOpen = open && m_settingsOpen; m_settingsHover = {}; }
+    bool IsKeyHelpOpen() const { return m_keyHelpOpen; }
     bool IsSettingsOpen() const { return m_settingsOpen; }
     // Returns true when the hover target changed (caller repaints).
     bool SetSettingsHover(SettingsHit h) {
@@ -153,11 +156,15 @@ private:
     };
     struct SettingsGeometry {
         float k = 1.0f; // shrink factor when the window is small
-        D2D1_RECT_F panel{}, close{}, btnDefault{}, btnIni{};
+        D2D1_RECT_F panel{}, close{}, help{}, btnDefault{}, btnIni{};
         std::vector<SettingsRowRect> rows;
     };
     SettingsGeometry GetSettingsGeometry() const;
     bool m_settingsOpen = false;
+    bool m_keyHelpOpen = false;
+    void DrawKeyboardHelp(ID2D1DeviceContext* dc);
+    struct KeyHelpGeometry { float k = 1.0f; D2D1_RECT_F panel{}, close{}; };
+    KeyHelpGeometry GetKeyHelpGeometry() const;
     void DrawRenamePanel(ID2D1DeviceContext* dc);
     struct RenameGeometry { float k = 1.0f; D2D1_RECT_F panel{}, field{}, note{}, ok{}, cancel{}; };
     RenameGeometry GetRenameGeometry() const;

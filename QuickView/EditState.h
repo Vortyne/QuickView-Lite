@@ -219,9 +219,6 @@ inline constexpr HotkeyRule kHotkeyRules[] = {
     { HotkeyAction::ZoomOut,          { VK_DOWN, 0 } },
     { HotkeyAction::OpenFile,         { 'O', 1 /* Ctrl */ } },
 
-    { HotkeyAction::ToggleAnimation,  { 'P', 0 } },
-    { HotkeyAction::AnimNextFrame,    { VK_OEM_PERIOD, 0 } },
-    { HotkeyAction::AnimPrevFrame,    { VK_OEM_COMMA, 0 } },
 
     { HotkeyAction::ToggleFullscreen, { VK_F11, 0 } },
 

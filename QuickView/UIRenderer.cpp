@@ -874,6 +874,7 @@ UIRenderer::SettingsGeometry UIRenderer::GetSettingsGeometry() const {
     const float top = std::round(((float)m_height - h) * 0.5f);
     g.panel = D2D1::RectF(left, top, left + w, top + h);
     g.close = D2D1::RectF(g.panel.right - 44.0f * u, top + 8.0f * u, g.panel.right - 12.0f * u, top + 40.0f * u);
+    g.help = D2D1::RectF(g.close.left - 36.0f * u, g.close.top, g.close.left - 4.0f * u, g.close.bottom);
 
     float y = top + headerH * u;
     for (const auto& def : kSettingRows) {
@@ -917,10 +918,17 @@ static ThemeSwitchParts GetThemeSwitchParts(const D2D1_RECT_F& row, const D2D1_R
 UIRenderer::SettingsHit UIRenderer::HitTestSettings(float x, float y) const {
     SettingsHit hit;
     if (!m_settingsOpen) return hit;
+    if (m_keyHelpOpen) {
+        const KeyHelpGeometry kg = GetKeyHelpGeometry();
+        if (!InRect(kg.panel, x, y)) return hit;
+        hit.id = InRect(kg.close, x, y) ? SettingId::Close : SettingId::Panel;
+        return hit;
+    }
     const SettingsGeometry g = GetSettingsGeometry();
     if (!InRect(g.panel, x, y)) return hit; // outside: None
     hit.id = SettingId::Panel;
     if (InRect(g.close, x, y)) { hit.id = SettingId::Close; return hit; }
+    if (InRect(g.help, x, y)) { hit.id = SettingId::Help; return hit; }
     if (InRect(g.btnDefault, x, y)) { hit.id = SettingId::DefaultViewer; return hit; }
     if (InRect(g.btnIni, x, y)) { hit.id = SettingId::EditIni; return hit; }
     for (const auto& r : g.rows) {
@@ -944,6 +952,7 @@ UIRenderer::SettingsHit UIRenderer::HitTestSettings(float x, float y) const {
 
 void UIRenderer::DrawSettingsPanel(ID2D1DeviceContext* dc) {
     if (!m_settingsOpen || !m_dwriteFactory) return;
+    if (m_keyHelpOpen) { DrawKeyboardHelp(dc); return; }
     const SettingsGeometry g = GetSettingsGeometry();
     const float u = m_uiScale * g.k;
     const bool light = QuickView::UI::Theme::ResolveEffectiveLightTheme();
@@ -992,6 +1001,20 @@ void UIRenderer::DrawSettingsPanel(ID2D1DeviceContext* dc) {
         const float cx = (g.close.left + g.close.right) * 0.5f, cy = (g.close.top + g.close.bottom) * 0.5f, r = 5.5f * u;
         dc->DrawLine(D2D1::Point2F(cx - r, cy - r), D2D1::Point2F(cx + r, cy + r), text.Get(), 1.5f * u);
         dc->DrawLine(D2D1::Point2F(cx - r, cy + r), D2D1::Point2F(cx + r, cy - r), text.Get(), 1.5f * u);
+    }
+    // Keyboard shortcuts (?)
+    if (m_settingsHover.id == SettingId::Help) dc->FillRoundedRectangle(D2D1::RoundedRect(g.help, 6.0f * u, 6.0f * u), hover.Get());
+    {
+        const float cx = (g.help.left + g.help.right) * 0.5f, cy = (g.help.top + g.help.bottom) * 0.5f, r = 9.0f * u;
+        dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), text.Get(), 1.4f * u);
+        ComPtr<IDWriteTextFormat> qFmt;
+        m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+                                          DWRITE_FONT_STRETCH_NORMAL, 13.0f * u, L"", &qFmt);
+        if (qFmt) {
+            qFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            qFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            dc->DrawText(L"?", 1, qFmt.Get(), D2D1::RectF(cx - r, cy - r - 0.5f * u, cx + r, cy + r - 0.5f * u), text.Get());
+        }
     }
 
     for (size_t i = 0; i < g.rows.size(); ++i) {
@@ -1061,6 +1084,254 @@ void UIRenderer::DrawSettingsPanel(ID2D1DeviceContext* dc) {
     };
     button(g.btnDefault, L"Set as default viewer", SettingId::DefaultViewer);
     button(g.btnIni, L"Edit settings file", SettingId::EditIni);
+}
+
+// ============================================================================
+// Keyboard shortcuts page ("?" in the settings panel)
+// ============================================================================
+namespace {
+enum KeyCat : int { KNone = 0, KBrowse, KZoom, KAnim, KFile, KView, KMod, KCatCount };
+
+struct KeyCap {
+    const wchar_t* cap;    // nullptr = empty space
+    float w;               // width in key units
+    KeyCat cat;
+    const wchar_t* action; // short label shown on the key
+};
+
+constexpr float kKeyPitch = 52.0f; // one key unit, design px
+constexpr float kNavX = 15.4f;     // left edge of the navigation cluster, in key units
+
+constexpr KeyCap kRowF[] = {
+    { L"Esc", 1, KView, L"Close" }, { nullptr, 1, KNone, nullptr },
+    { L"F1", 1, KNone, nullptr }, { L"F2", 1, KNone, nullptr }, { L"F3", 1, KNone, nullptr }, { L"F4", 1, KNone, nullptr },
+    { nullptr, 0.5f, KNone, nullptr },
+    { L"F5", 1, KNone, nullptr }, { L"F6", 1, KNone, nullptr }, { L"F7", 1, KNone, nullptr }, { L"F8", 1, KNone, nullptr },
+    { nullptr, 0.5f, KNone, nullptr },
+    { L"F9", 1, KNone, nullptr }, { L"F10", 1, KNone, nullptr }, { L"F11", 1, KView, L"Full screen" }, { L"F12", 1, KNone, nullptr },
+};
+constexpr KeyCap kRow1[] = {
+    { L"`", 1, KNone, nullptr },
+    { L"1", 1, KView, L"Auto" }, { L"2", 1, KView, L"Smooth" }, { L"3", 1, KView, L"Pixel art" }, { L"4", 1, KView, L"High quality" },
+    { L"5", 1, KNone, nullptr }, { L"6", 1, KNone, nullptr }, { L"7", 1, KNone, nullptr }, { L"8", 1, KNone, nullptr },
+    { L"9", 1, KNone, nullptr }, { L"0", 1, KNone, nullptr },
+    { L"−", 1, KZoom, L"Zoom out" }, { L"+", 1, KZoom, L"Zoom in" }, { L"Backspace", 2, KNone, nullptr },
+};
+constexpr KeyCap kRow2[] = {
+    { L"Tab", 1.5f, KNone, nullptr },
+    { L"Q", 1, KZoom, L"100%" }, { L"W", 1, KZoom, L"Zoom in" }, { L"E", 1, KZoom, L"Fit" }, { L"R", 1, KFile, L"Rename" },
+    { L"T", 1, KNone, nullptr }, { L"Y", 1, KNone, nullptr }, { L"U", 1, KNone, nullptr }, { L"I", 1, KView, L"Info bar" },
+    { L"O", 1, KFile, L"Open (Ctrl)" }, { L"P", 1, KNone, nullptr },
+    { L"[", 1, KNone, nullptr }, { L"]", 1, KNone, nullptr }, { L"\\", 1.5f, KNone, nullptr },
+};
+constexpr KeyCap kRow3[] = {
+    { L"Caps", 1.75f, KNone, nullptr },
+    { L"A", 1, KBrowse, L"Previous" }, { L"S", 1, KZoom, L"Zoom out" }, { L"D", 1, KBrowse, L"Next" },
+    { L"F", 1, KNone, nullptr }, { L"G", 1, KNone, nullptr }, { L"H", 1, KNone, nullptr }, { L"J", 1, KNone, nullptr },
+    { L"K", 1, KNone, nullptr }, { L"L", 1, KNone, nullptr }, { L";", 1, KNone, nullptr }, { L"'", 1, KNone, nullptr },
+    { L"Enter", 2.25f, KFile, L"Properties (Alt)" },
+};
+constexpr KeyCap kRow4[] = {
+    { L"Shift", 2.25f, KNone, nullptr },
+    { L"Z", 1, KAnim, L"Previous frame" }, { L"X", 1, KAnim, L"Play / pause" }, { L"C", 1, KAnim, L"Next frame" },
+    { L"V", 1, KNone, nullptr }, { L"B", 1, KNone, nullptr }, { L"N", 1, KNone, nullptr }, { L"M", 1, KNone, nullptr },
+    { L",", 1, KNone, nullptr }, { L".", 1, KNone, nullptr }, { L"/", 1, KNone, nullptr },
+    { L"Shift", 2.75f, KNone, nullptr },
+};
+constexpr KeyCap kRow5[] = {
+    { L"Ctrl", 1.25f, KNone, nullptr }, { L"Win", 1.25f, KNone, nullptr }, { L"Alt", 1.25f, KNone, nullptr },
+    { L"Space", 6.25f, KZoom, L"Fit ↔ 100%" },
+    { L"Alt", 1.25f, KNone, nullptr }, { L"Win", 1.25f, KNone, nullptr }, { L"Menu", 1.25f, KNone, nullptr },
+    { L"Ctrl", 1.25f, KNone, nullptr },
+};
+constexpr KeyCap kNavF[]  = { { L"PrtSc", 1, KNone, nullptr }, { L"ScrLk", 1, KNone, nullptr }, { L"Pause", 1, KNone, nullptr } };
+constexpr KeyCap kNav1[]  = { { L"Ins", 1, KNone, nullptr }, { L"Home", 1, KBrowse, L"First" }, { L"PgUp", 1, KBrowse, L"Previous" } };
+constexpr KeyCap kNav2[]  = { { L"Del", 1, KFile, L"Delete" }, { L"End", 1, KBrowse, L"Last" }, { L"PgDn", 1, KBrowse, L"Next" } };
+constexpr KeyCap kNav4[]  = { { nullptr, 1, KNone, nullptr }, { L"↑", 1, KZoom, L"Zoom in" } };
+constexpr KeyCap kNav5[]  = { { L"←", 1, KBrowse, L"Previous" }, { L"↓", 1, KZoom, L"Zoom out" }, { L"→", 1, KBrowse, L"Next" } };
+
+D2D1_COLOR_F KeyCatColor(int cat) {
+    switch (cat) {
+        case KBrowse: return D2D1::ColorF(0.26f, 0.56f, 1.00f, 1.0f);
+        case KZoom:   return D2D1::ColorF(0.20f, 0.74f, 0.42f, 1.0f);
+        case KAnim:   return D2D1::ColorF(1.00f, 0.58f, 0.12f, 1.0f);
+        case KFile:   return D2D1::ColorF(0.68f, 0.44f, 1.00f, 1.0f);
+        case KView:   return D2D1::ColorF(0.96f, 0.34f, 0.50f, 1.0f);
+        case KMod:    return D2D1::ColorF(0.86f, 0.74f, 0.16f, 1.0f);
+        default:      return D2D1::ColorF(0.5f, 0.5f, 0.5f, 1.0f);
+    }
+}
+constexpr const wchar_t* kKeyCatNames[KCatCount] = { L"", L"Browse", L"Zoom", L"Animation", L"File", L"View", L"With Ctrl / Alt" };
+} // namespace
+
+UIRenderer::KeyHelpGeometry UIRenderer::GetKeyHelpGeometry() const {
+    KeyHelpGeometry g;
+    const float s = m_uiScale;
+    const float fullW = 1010.0f * s, fullH = 566.0f * s;
+    g.k = (std::min)(1.0f, (std::min)(((float)m_width - 16.0f) / fullW, ((float)m_height - 16.0f) / fullH));
+    g.k = (std::max)(g.k, 0.35f);
+    const float u = s * g.k;
+    const float w = 1010.0f * u, h = 566.0f * u;
+    const float left = std::round(((float)m_width - w) * 0.5f);
+    const float top = std::round(((float)m_height - h) * 0.5f);
+    g.panel = D2D1::RectF(left, top, left + w, top + h);
+    g.close = D2D1::RectF(g.panel.right - 44.0f * u, top + 8.0f * u, g.panel.right - 12.0f * u, top + 40.0f * u);
+    return g;
+}
+
+void UIRenderer::DrawKeyboardHelp(ID2D1DeviceContext* dc) {
+    const KeyHelpGeometry g = GetKeyHelpGeometry();
+    const float u = m_uiScale * g.k;
+    const bool light = QuickView::UI::Theme::ResolveEffectiveLightTheme();
+
+    ComPtr<ID2D1SolidColorBrush> dim, panelBg, border, text, sub, hover, keyBg, keyBorder, fill;
+    dc->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, light ? 0.30f : 0.45f), &dim);
+    dc->CreateSolidColorBrush(light ? D2D1::ColorF(0.975f, 0.975f, 0.98f, 1.0f) : D2D1::ColorF(0.13f, 0.13f, 0.145f, 1.0f), &panelBg);
+    dc->CreateSolidColorBrush(light ? D2D1::ColorF(0, 0, 0, 0.14f) : D2D1::ColorF(1, 1, 1, 0.12f), &border);
+    dc->CreateSolidColorBrush(light ? D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f) : D2D1::ColorF(0.93f, 0.93f, 0.95f, 1.0f), &text);
+    dc->CreateSolidColorBrush(light ? D2D1::ColorF(0.35f, 0.35f, 0.40f, 1.0f) : D2D1::ColorF(0.70f, 0.70f, 0.74f, 1.0f), &sub);
+    dc->CreateSolidColorBrush(light ? D2D1::ColorF(0, 0, 0, 0.06f) : D2D1::ColorF(1, 1, 1, 0.07f), &hover);
+    dc->CreateSolidColorBrush(light ? D2D1::ColorF(1, 1, 1, 1) : D2D1::ColorF(0.18f, 0.18f, 0.20f, 1.0f), &keyBg);
+    dc->CreateSolidColorBrush(light ? D2D1::ColorF(0, 0, 0, 0.16f) : D2D1::ColorF(1, 1, 1, 0.10f), &keyBorder);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &fill);
+    if (!dim || !panelBg || !border || !text || !sub || !hover || !keyBg || !keyBorder || !fill) return;
+
+    auto makeFmt = [&](float size, DWRITE_FONT_WEIGHT weight, DWRITE_TEXT_ALIGNMENT align, bool wrap) {
+        ComPtr<IDWriteTextFormat> f;
+        m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+                                          DWRITE_FONT_STRETCH_NORMAL, size * u, L"", &f);
+        if (f) {
+            f->SetTextAlignment(align);
+            f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            f->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+        return f;
+    };
+    ComPtr<IDWriteTextFormat> titleFmt = makeFmt(17.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false);
+    ComPtr<IDWriteTextFormat> capFmt = makeFmt(14.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false);
+    ComPtr<IDWriteTextFormat> idleFmt = makeFmt(11.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, false);
+    ComPtr<IDWriteTextFormat> actFmt = makeFmt(10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    ComPtr<IDWriteTextFormat> headFmt = makeFmt(12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false);
+    ComPtr<IDWriteTextFormat> lineFmt = makeFmt(12.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, false);
+    ComPtr<IDWriteTextFormat> legendFmt = makeFmt(12.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, false);
+    if (!titleFmt || !capFmt || !idleFmt || !actFmt || !headFmt || !lineFmt || !legendFmt) return;
+    actFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+
+    dc->FillRectangle(D2D1::RectF(0, 0, (float)m_width, (float)m_height), dim.Get());
+    const D2D1_ROUNDED_RECT pr = D2D1::RoundedRect(g.panel, 10.0f * u, 10.0f * u);
+    dc->FillRoundedRectangle(pr, panelBg.Get());
+    dc->DrawRoundedRectangle(pr, border.Get(), 1.0f);
+
+    const float pad = 28.0f * u;
+    dc->DrawText(L"Keyboard shortcuts", 18, titleFmt.Get(),
+                 D2D1::RectF(g.panel.left + pad, g.panel.top, g.panel.left + 260.0f * u, g.panel.top + 52.0f * u), text.Get());
+
+    // Close (x): back to Settings
+    if (m_settingsHover.id == SettingId::Close) dc->FillRoundedRectangle(D2D1::RoundedRect(g.close, 6.0f * u, 6.0f * u), hover.Get());
+    {
+        const float cx = (g.close.left + g.close.right) * 0.5f, cy = (g.close.top + g.close.bottom) * 0.5f, r = 5.5f * u;
+        dc->DrawLine(D2D1::Point2F(cx - r, cy - r), D2D1::Point2F(cx + r, cy + r), text.Get(), 1.5f * u);
+        dc->DrawLine(D2D1::Point2F(cx - r, cy + r), D2D1::Point2F(cx + r, cy - r), text.Get(), 1.5f * u);
+    }
+
+    // Colour legend along the header
+    {
+        float x = g.panel.left + 250.0f * u;
+        const float cy = g.panel.top + 26.0f * u;
+        for (int c = KBrowse; c < KMod; ++c) { // modifiers are drawn as plain keys
+            fill->SetColor(KeyCatColor(c));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, cy - 6.0f * u, x + 12.0f * u, cy + 6.0f * u), 3.0f * u, 3.0f * u), fill.Get());
+            const wchar_t* name = kKeyCatNames[c];
+            const float tw = MeasureTextWidth(name, legendFmt.Get());
+            dc->DrawText(name, (UINT32)wcslen(name), legendFmt.Get(),
+                         D2D1::RectF(x + 18.0f * u, cy - 10.0f * u, x + 18.0f * u + tw + 4.0f * u, cy + 10.0f * u), sub.Get());
+            x += 18.0f * u + tw + 22.0f * u;
+        }
+    }
+
+    // The keyboard
+    const float P = kKeyPitch * u, gap = 4.0f * u;
+    const float kbLeft = g.panel.left + (1010.0f * u - (kNavX + 3.0f) * P) * 0.5f;
+    const float kbTop = g.panel.top + 56.0f * u;
+    auto drawKey = [&](const KeyCap& kc, float x, float y) {
+        if (!kc.cap) return;
+        const D2D1_RECT_F r = D2D1::RectF(x + gap * 0.5f, y + gap * 0.5f, x + kc.w * P - gap * 0.5f, y + P - gap * 0.5f);
+        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(r, 5.0f * u, 5.0f * u);
+        const UINT32 capLen = (UINT32)wcslen(kc.cap);
+        if (kc.cat == KNone) {
+            dc->FillRoundedRectangle(rr, keyBg.Get());
+            dc->DrawRoundedRectangle(rr, keyBorder.Get(), 1.0f);
+            sub->SetOpacity(0.45f);
+            dc->DrawText(kc.cap, capLen, idleFmt.Get(), r, sub.Get());
+            sub->SetOpacity(1.0f);
+            return;
+        }
+        D2D1_COLOR_F c = KeyCatColor(kc.cat);
+        c.a = light ? 0.22f : 0.30f;
+        fill->SetColor(c);
+        dc->FillRoundedRectangle(rr, fill.Get());
+        c.a = 1.0f;
+        fill->SetColor(c);
+        dc->DrawRoundedRectangle(rr, fill.Get(), 1.6f * u);
+        dc->DrawText(kc.cap, capLen, capFmt.Get(),
+                     kc.action ? D2D1::RectF(r.left, r.top + 2.0f * u, r.right, r.top + 20.0f * u) : r, text.Get());
+        if (kc.action) {
+            dc->DrawText(kc.action, (UINT32)wcslen(kc.action), actFmt.Get(),
+                         D2D1::RectF(r.left + 2.0f * u, r.top + 19.0f * u, r.right - 2.0f * u, r.bottom - 1.0f * u), text.Get());
+        }
+    };
+    auto drawRow = [&](const KeyCap* keys, size_t n, float xUnits, float yUnits) {
+        float x = kbLeft + xUnits * P;
+        const float y = kbTop + yUnits * P;
+        for (size_t i = 0; i < n; ++i) {
+            drawKey(keys[i], x, y);
+            x += keys[i].w * P;
+        }
+    };
+    constexpr float kRowGap = 0.3f; // space under the function row
+    drawRow(kRowF, std::size(kRowF), 0, 0);
+    drawRow(kRow1, std::size(kRow1), 0, 1 + kRowGap);
+    drawRow(kRow2, std::size(kRow2), 0, 2 + kRowGap);
+    drawRow(kRow3, std::size(kRow3), 0, 3 + kRowGap);
+    drawRow(kRow4, std::size(kRow4), 0, 4 + kRowGap);
+    drawRow(kRow5, std::size(kRow5), 0, 5 + kRowGap);
+    drawRow(kNavF, std::size(kNavF), kNavX, 0);
+    drawRow(kNav1, std::size(kNav1), kNavX, 1 + kRowGap);
+    drawRow(kNav2, std::size(kNav2), kNavX, 2 + kRowGap);
+    drawRow(kNav4, std::size(kNav4), kNavX, 4 + kRowGap);
+    drawRow(kNav5, std::size(kNav5), kNavX, 5 + kRowGap);
+
+    // Below the keyboard: combos, mouse, notes
+    struct Line { const wchar_t* key; const wchar_t* what; };
+    static constexpr Line kCombos[] = {
+        { L"Ctrl+O", L"Open a file" }, { L"Ctrl+C", L"Copy image" }, { L"Ctrl+Shift+C", L"Copy path" },
+        { L"Ctrl+W", L"Close" }, { L"Alt+Enter", L"Properties" },
+    };
+    static constexpr Line kMouse[] = {
+        { L"Wheel", L"Zoom" }, { L"Drag", L"Pan, or move the window" }, { L"Double-click", L"Full screen" },
+        { L"Middle-drag", L"Move the window" }, { L"Side buttons, tilt", L"Previous / next" },
+    };
+    static constexpr Line kNotes[] = {
+        { L"Hold", L"Zoom and frame keys repeat" }, { L"Numpad 1-4", L"Scaling too" },
+        { L"Z X C", L"Animations only" }, { L"Right-click", L"Menu and Settings" },
+    };
+    const float secTop = kbTop + (6.0f + kRowGap) * P + 18.0f * u;
+    const float colW = (1010.0f * u - 2.0f * pad) / 3.0f;
+    const float lineH = 21.0f * u;
+    auto drawColumn = [&](int col, const wchar_t* head, const Line* lines, size_t n, float keyW) {
+        const float x = g.panel.left + pad + col * colW;
+        dc->DrawText(head, (UINT32)wcslen(head), headFmt.Get(), D2D1::RectF(x, secTop, x + colW, secTop + lineH), text.Get());
+        for (size_t i = 0; i < n; ++i) {
+            const float y = secTop + lineH * (float)(i + 1) + 2.0f * u;
+            dc->DrawText(lines[i].key, (UINT32)wcslen(lines[i].key), headFmt.Get(),
+                         D2D1::RectF(x, y, x + keyW, y + lineH), text.Get());
+            dc->DrawText(lines[i].what, (UINT32)wcslen(lines[i].what), lineFmt.Get(),
+                         D2D1::RectF(x + keyW, y, x + colW - 8.0f * u, y + lineH), sub.Get());
+        }
+    };
+    drawColumn(0, L"With Ctrl / Alt", kCombos, std::size(kCombos), 104.0f * u);
+    drawColumn(1, L"Mouse", kMouse, std::size(kMouse), 120.0f * u);
+    drawColumn(2, L"Notes", kNotes, std::size(kNotes), 90.0f * u);
 }
 
 // ============================================================================

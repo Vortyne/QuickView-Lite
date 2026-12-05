@@ -40,8 +40,8 @@ the others in its folder are part of browsing is a setting (off by default).
 | Pan | Drag |
 | Move the window | Drag an image that fits, or middle-drag |
 | Fullscreen on / off | F11, double-click |
-| Play / pause animation | P, X |
-| Step frames (hold to keep stepping) | Z / C, , and . |
+| Play / pause animation | X |
+| Step frames (hold to keep stepping) | Z / C |
 | Seek (animations) | Click or drag the seek bar |
 | Open a file | Ctrl+O |
 | Copy image / copy path | Ctrl+C / Ctrl+Shift+C |
@@ -53,6 +53,11 @@ the others in its folder are part of browsing is a setting (off by default).
 
 Zoom keys and Q / E / Space change the zoom inside the window; whether the
 window itself grows and shrinks with the image is a setting.
+
+The **?** at the top of the Settings panel shows all of this on a keyboard,
+with every key the viewer uses coloured by what it does and labelled.
+
+![The keyboard shortcuts page](docs/screenshots/shortcuts.png)
 
 The **info bar** shows the file name on top and, below it, the position in the
 folder, the image size, the file size and the zoom, each in a fixed-width slot
@@ -74,7 +79,9 @@ Properties, Rename, Delete, the scaling method, Fullscreen, Settings and Exit.
 ## Settings
 
 Settings in the right-click menu opens a panel in the middle of the viewer.
-Changes apply and save at once; Esc, the × or a click outside closes it.
+Changes apply and save at once; Esc, the × or a click outside closes it. The
+**?** next to the × opens the keyboard shortcuts page; Esc, its × or a click
+outside goes back to Settings.
 "Max window size" only matters while "Resize window on browse / zoom" is on,
 and is dimmed otherwise. The scaling method is not in the panel: it is in the
 right-click menu and on keys 1-4.

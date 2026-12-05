@@ -4495,6 +4495,13 @@ static void OpenSettingsPanel(HWND hwnd, bool open) {
     (void)hwnd;
 }
 
+// The keyboard shortcuts page sits on top of Settings; closing it goes back there.
+static void ShowKeyboardHelp(bool open) {
+    if (!g_uiRenderer) return;
+    g_uiRenderer->SetKeyHelpOpen(open);
+    RequestRepaint(PaintLayer::Static);
+}
+
 template <size_t N>
 static float StepInList(float current, const float (&values)[N], int dir) {
     size_t idx = 0;
@@ -4515,7 +4522,11 @@ static void ApplySettingsPanelClick(HWND hwnd, UIRenderer::SettingsHit hit) {
     const int dir = hit.dir == 0 ? 1 : hit.dir;
     bool themeOrFont = false;
     switch (hit.id) {
-        case S::Close: OpenSettingsPanel(hwnd, false); return;
+        case S::Close:
+            if (g_uiRenderer->IsKeyHelpOpen()) ShowKeyboardHelp(false); // back to Settings
+            else OpenSettingsPanel(hwnd, false);
+            return;
+        case S::Help: ShowKeyboardHelp(true); return;
         case S::LightTheme: {
             const bool want = hit.dir < 0 ? false : hit.dir > 0 ? true : !g_config.LightTheme;
             if (want == g_config.LightTheme) return; // clicked the side already chosen
@@ -4570,7 +4581,10 @@ static bool HandleSettingsPanelMouse(HWND hwnd, UINT message, POINT pt) {
             return true;
         case WM_LBUTTONDOWN:
         case WM_LBUTTONDBLCLK: // fast repeated clicks on a stepper
-            if (hit.id == S::None) OpenSettingsPanel(hwnd, false); // click outside closes
+            if (hit.id == S::None) { // click outside closes (the shortcuts page first)
+                if (g_uiRenderer->IsKeyHelpOpen()) ShowKeyboardHelp(false);
+                else OpenSettingsPanel(hwnd, false);
+            }
             else ApplySettingsPanelClick(hwnd, hit);
             return true;
         default:
@@ -5560,7 +5574,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
         if (g_uiRenderer && g_uiRenderer->IsSettingsOpen()) {
-            if (vk == VK_ESCAPE) OpenSettingsPanel(hwnd, false);
+            if (vk == VK_ESCAPE) {
+                if (g_uiRenderer->IsKeyHelpOpen()) ShowKeyboardHelp(false);
+                else OpenSettingsPanel(hwnd, false);
+            }
             if (message == WM_SYSKEYDOWN) break; // keep Alt+F4
             return 0;
         }
@@ -5581,7 +5598,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 Navigate(hwnd, vk == 'A' ? -1 : 1);
                 return 0;
             }
-            if ((vk == 'Z' || vk == 'X' || vk == 'C') && GetPlaybackBarHeight() > 0) {
+            const auto& animRes = GetPaneContext(PaneSlot::Primary).resource;
+            if ((vk == 'Z' || vk == 'X' || vk == 'C') && animRes.animator && animRes.animator->IsAnimated()) {
                 const bool isRepeat = (lParam & (1 << 30)) != 0;
                 if (vk == 'X') {
                     if (!isRepeat) ToggleAnimationPlayback(hwnd);
