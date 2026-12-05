@@ -5,23 +5,22 @@
 #include <vector>
 #include <utility>
 #include <unordered_map>
-#include <unordered_set>
+#include <optional>
+#include <mutex>
 #include <atomic>
 #include <thread>
 #include <algorithm>
 #include <cwctype>
 #include <functional>
 #include <Shlwapi.h>   // for StrCmpLogicalW
-#include "EditState.h" // for g_runtime
-#include "exif.h"      // for easyexif
 #include "SupportedExtensions.h" // Unified supported extensions
 #include "StringUtils.h"
-#include "ArchiveVFS.h"
 
 #pragma comment(lib, "Shlwapi.lib")
 
 // [Directory Watcher] Custom window message posted when background scan completes
 constexpr UINT WM_NAVIGATOR_DIR_CHANGED = WM_APP + 50;
+constexpr WPARAM NAVIGATOR_EXPLORER_REFRESH = 1; // wParam: only the Explorer item count changed
 
 // [ImageID Architecture] Stable content-based unique identifier
 using ImageID = size_t;  // 64-bit path hash
@@ -37,19 +36,11 @@ struct ExplorerFolderView;
 
 class FileNavigator {
 public:
-    // [RAW+JPEG Pairing] A RAW hidden behind its same-name rendered sibling
-    struct PairedRaw {
-        std::wstring path;
-        uintmax_t size = 0;
-        ImageID id = 0;
-    };
-
     // Background scan result (produced by watcher thread, consumed by main thread)
     struct DirectoryScanResult {
         std::vector<std::wstring> files;
         std::vector<uintmax_t> sizes;
         std::vector<ImageID> ids;
-        std::unordered_map<ImageID, PairedRaw> pairedRaws;
     };
 
     // Background Explorer cursor bind result (produced by watcher thread, consumed on UI thread)
@@ -66,7 +57,7 @@ public:
     };
 
     FileNavigator() = default;
-    ~FileNavigator() { StopPairVerification(true); StopDirectoryWatcher(); }
+    ~FileNavigator() { StopDirectoryWatcher(); }
     FileNavigator(const FileNavigator&) = delete;
     FileNavigator& operator=(const FileNavigator&) = delete;
 
@@ -84,29 +75,27 @@ public:
     void InitializeForBoot(const std::wstring& currentPath, HWND hwnd = nullptr);
     void HydrateBootNavigator();
 
-    // If `path` is already in the current playlist (or is a RAW folded
-    // behind a rendered sibling), retarget the index and return true.
+    // If `path` is already in the current playlist, retarget the index and return true.
     // Used to open another file in the same folder without re-listing.
     bool TrySelectExisting(const std::wstring& path);
 
     // Build the compact on-disk playlist (names-only directory pass).
-    // No-op when the list is already materialized or this is an archive,
-    // unless forceEvenIfExplorerBound is true (e.g. Gallery needs a full list
-    // sorted with Explorer's column).
+    // No-op when the list is already materialized, unless
+    // forceEvenIfExplorerBound is true.
     void EnsureMaterialized(bool forceEvenIfExplorerBound = false);
-    bool UsingExplorerCursor() const { return m_explorerBound && !m_playlistReady && !m_archive; }
+    bool UsingExplorerCursor() const { return m_explorerBound && !m_playlistReady; }
     // Re-read the live Explorer view (sort column + current-file index).
     // Auto mode calls this before Next/Prev and when the window is activated.
     void SyncWithExplorer();
 
-    std::wstring Next(bool loop = true);
-    std::wstring Previous(bool loop = true);
+    // Always loops: past the last file wraps to the first (HitEnd() reports it).
+    std::wstring Next();
+    std::wstring Previous();
     std::wstring First();
     std::wstring Last();
     
     inline bool HitEnd() const { return m_hitEnd; }
 
-    std::wstring GetCrossFolderMessage();
     std::wstring PeekNext() const;
     std::wstring PeekPrevious() const;
     void Refresh();
@@ -118,7 +107,7 @@ public:
     bool RemoveAt(int index);
     const std::wstring& GetWatchedDir() const { return m_watchedDir; }
 
-    // Random Access (For Gallery Virtualization)
+    // Random access
     const std::wstring& GetFile(int index) const;
     // Pure in-memory lookup: returns cached/materialized path or empty string without COM/IO.
     const std::wstring& TryGetCachedFile(int index) const;
@@ -127,30 +116,6 @@ public:
     uintmax_t GetFileSize(int index) const;
     ImageID GetImageID(int index) const;
 
-    // Virtual file system accessors
-    inline bool IsVirtualPath(const std::wstring& path) const {
-        return path.find(L"|") != std::wstring::npos;
-    }
-
-    // Parse virtual path avoiding exceptions
-    static bool ParseVirtualPath(const std::wstring& path, std::wstring& outArchivePath, size_t& outIndex);
-    static std::wstring MakeMultiPagePath(const std::wstring& hostPath, uint32_t pageIndex, uint32_t totalPages);
-    static std::wstring MakeIcoFramePath(const std::wstring& hostPath, uint32_t frameIndex, uint16_t w, uint16_t h, uint16_t bpp);
-    static bool IsMultiPageVirtualPath(const std::wstring& path);
-    static std::wstring GetPhysicalPath(const std::wstring& path);
-
-    // Book Mode (switch navigator/gallery between inner pages and parent folder)
-    bool IsBookModeActive() const { return m_bookModeActive || (m_archive != nullptr); }
-    bool IsArchiveParentBrowse() const { return m_savedFromArchive; }
-    bool IsDocumentOnlyScan() const { return m_documentOnlyScan; }
-    bool CanToggleBookMode() const { return m_bookModeActive || (m_archive != nullptr) || m_savedFromArchive; }
-    const std::wstring& GetBookHostPath() const { return m_bookHostPath; }
-    bool EnterBookModeWithPages(const std::wstring& hostPath, std::vector<std::wstring> pagePaths, uint32_t startPage, bool allowSinglePage = false);
-    bool EnterMultiPageBookMode(const std::wstring& hostPath, uint32_t pageCount, uint32_t startPage, bool allowSinglePage = false);
-    bool ExitBookMode(std::wstring& outTargetPath);
-    bool ReenterArchiveBookMode();
-
-    inline QuickView::IArchive* GetArchive() const { return m_archive.get(); }
     inline const std::vector<std::wstring>& GetAllFiles() const { return m_files; }
 
     // [ImageID] Get hash ID for current image
@@ -163,38 +128,10 @@ public:
         return ComputePathHash(path);
     }
 
-    // [RAW+JPEG Pairing] "+CR3"-style label for a hidden RAW (its uppercase
-    // extension) — shared by the gallery badge, window title and info panel.
-    static std::wstring PairedRawLabel(const PairedRaw& raw) {
-        std::wstring_view ext = QuickView::ExtensionOf(raw.path);
-        if (!ext.empty()) ext.remove_prefix(1); // drop the dot
-        std::wstring label = L"+";
-        for (wchar_t c : ext) label += (wchar_t)std::towupper(c);
-        return label;
-    }
-
-    // [RAW+JPEG Pairing] Query the RAW hidden behind a rendered file (by the
-    // rendered file's ImageID); nullptr if that file has no hidden RAW.
-    inline const PairedRaw* GetPairedRaw(ImageID renderedId) const {
-        auto it = m_pairedRaws.find(renderedId);
-        return it == m_pairedRaws.end() ? nullptr : &it->second;
-    }
-    inline bool HasPairedRaw(ImageID renderedId) const {
-        return m_pairedRaws.find(renderedId) != m_pairedRaws.end();
-    }
-    inline size_t PairedRawCount() const { return m_pairedRaws.size(); }
-
-
     // [Directory Watcher] Apply pending scan result from background thread (main thread only)
     void ApplyPendingScanResult();
     // Refresh IFolderView::ItemCount after a directory change (Explorer cursor).
     void RefreshExplorerCount();
-
-    // [RAW+JPEG Pairing] Re-list the watched directory synchronously and apply
-    // the result (main thread only) -- used when the pairing setting toggles,
-    // so the open folder folds/unfolds without waiting for a watcher event.
-    // No-op for archives and when no folder is open.
-    void RescanDirectory();
 
     // Shared sort comparator for Entry vectors (used by Initialize and PerformDirectoryScan).
     // sortOrder 0 (Auto) maps the live Explorer window's sort column; it does
@@ -204,7 +141,6 @@ public:
         uintmax_t s = 0;
         uint64_t m = 0; // Win32 FILETIME last-write 100ns ticks
         std::wstring t; // type (extension)
-        std::string exifDate; // EXIF DateTaken
     };
 
     static void SortEntries(std::vector<SortEntry>& entries, int sortOrder, bool sortDesc, const std::wstring& dirPath = L"");
@@ -212,53 +148,7 @@ public:
     // Does not enumerate folder items (O(open Explorer windows), not O(files)).
     static bool ResolveExplorerSortColumn(const std::wstring& targetDir, int& sortOrder, bool& sortDesc);
 
-    // [RAW+JPEG Pairing] Fold same-name RAW + rendered pairs: strict 1:1 per
-    // stem (exactly one RAW and exactly one whitelisted rendered still), the
-    // RAW entry is removed and recorded in outPairedRaws keyed by the rendered
-    // file's ImageID. Pairs whose rendered ImageID is in skipRendered (capture
-    // times verified as mismatching) are left unfolded. Shared by Initialize
-    // and PerformDirectoryScan; pure on its inputs so it is unit-testable.
-    static void ApplyRawJpegPairing(std::vector<SortEntry>& entries,
-                                    std::unordered_map<ImageID, PairedRaw>& outPairedRaws,
-                                    const std::unordered_set<ImageID>* skipRendered = nullptr);
-
-    // [RAW+JPEG Pairing] Parse an EXIF "YYYY:MM:DD HH:MM:SS" timestamp to a
-    // local-time epoch value (the same convention LibRaw uses); 0 = unparsable.
-    static int64_t ParseExifDateTime(const std::string& exifDateTime);
-
-    // STRICT verification: a pair holds only when both capture times were
-    // read successfully AND are exactly equal (one shutter actuation writes
-    // the identical DateTimeOriginal into both files). An unreadable side
-    // fails verification too -- a same-name file without a readable capture
-    // time is likely not the camera's rendered output of this shot.
-    static bool PairVerificationFails(int64_t rendered, int64_t raw) {
-        return rendered == 0 || raw == 0 || rendered != raw;
-    }
-
-    // [RAW+JPEG Pairing] Capture-time reader for everything easyexif (JPEG
-    // only) cannot parse: RAW via LibRaw, HEIF etc. via WIC. Injected at
-    // startup because the unit-test binary links FileNavigator without
-    // LibRaw/WIC. Returns 0 when unavailable.
-    // [Ratings] Injected predicate: true when QuickView itself wrote a file
-    // in the watched folder a moment ago, so a directory-change notification
-    // is its own echo and rescanning would be waste. Injected rather than
-    // called directly to keep the navigator (and the test binary) free of the
-    // rating subsystem.
-    using SelfWriteProbe = bool (*)();
-    static void SetSelfWriteProbe(SelfWriteProbe probe) {
-        s_selfWriteProbe.store(probe, std::memory_order_release);
-    }
-
-    using CaptureTimeFallbackReader = int64_t (*)(const wchar_t* path);
-    static void SetCaptureTimeFallbackReader(CaptureTimeFallbackReader reader) {
-        s_captureTimeFallback.store(reader, std::memory_order_release);
-    }
-
 private:
-    static std::wstring_view GetPhysicalHostPath(std::wstring_view vfsPath);
-    static std::vector<std::wstring> GetSortedSiblings(std::wstring_view parentDir);
-    std::wstring FindAdjacentFolderImage(bool next);
-
     // [Directory Watcher] Background directory monitoring
     DirectoryScanResult PerformDirectoryScan();
     void WatcherThreadProc();
@@ -279,49 +169,16 @@ private:
     void PrefetchExplorerWindowAround(const ExplorerFolderView& view, int centerIndex) const;
     bool IsExplorerVisibleImage(const std::wstring& path) const;
     std::wstring ExplorerStep(int dir);
+    bool TryExplorerStep(int dir, std::wstring& outPath);
     std::wstring ExplorerStepWithView(const ExplorerFolderView& view, int dir);
     const std::wstring& CacheExplorerPath(int index, std::wstring path) const;
-
-    // [RAW+JPEG Pairing] Asynchronous capture-time verification of the folded
-    // pairs. Confirmed mismatches go into m_verifyUnpaired and a rescan is
-    // handed to the main thread through the directory-watcher channel.
-    void StartPairVerification();
-    void StopPairVerification(bool forceSync = false);
 
     // Data Members
     std::vector<std::wstring> m_files;
     std::vector<uintmax_t> m_sizes;
     std::vector<ImageID> m_ids;  // [ImageID] Precomputed path hashes
-    // [RAW+JPEG Pairing] Hidden RAWs keyed by their rendered sibling's ImageID
-    std::unordered_map<ImageID, PairedRaw> m_pairedRaws;
-
-    // [RAW+JPEG Pairing] Capture-time verification state. Sets are keyed by
-    // the rendered file's ImageID and guarded by m_verifyMutex; they belong to
-    // m_verifyDir and reset when the browsed folder changes.
-    std::thread m_verifyThread;
-    mutable std::mutex m_verifyMutex;
-    std::unordered_set<ImageID> m_verifyDone;      // checked (match or mismatch)
-    std::unordered_set<ImageID> m_verifyUnpaired;  // confirmed mismatch: never fold
-    std::wstring m_verifyDir;
-    std::atomic<uint32_t> m_verifyGeneration{ 0 }; // cancels superseded runs
-    inline static std::atomic<CaptureTimeFallbackReader> s_captureTimeFallback{ nullptr };
-    inline static std::atomic<SelfWriteProbe> s_selfWriteProbe{ nullptr };
     int m_currentIndex = -1;
     bool m_hitEnd = false;
-    std::wstring m_crossFolderMessage;
-
-    // VFS & Book Mode Support
-    std::unique_ptr<QuickView::IArchive> m_archive;
-    bool m_bookModeActive = false;
-    bool m_savedFromArchive = false;
-    std::wstring m_bookHostPath;
-    std::vector<std::wstring> m_savedFolderFiles;
-    std::vector<uintmax_t> m_savedFolderSizes;
-    std::vector<ImageID> m_savedFolderIds;
-    std::unordered_map<ImageID, PairedRaw> m_savedFolderPairedRaws;
-    int m_savedFolderIndex = -1;
-    std::wstring m_savedWatchedDir;
-    bool m_documentOnlyScan = false;
 
     // [Directory Watcher] Background monitoring state
     HWND m_hwnd = nullptr;
@@ -343,9 +200,10 @@ private:
     std::optional<DirectoryScanResult> m_pendingScanResult;
     std::atomic<bool> m_needExplorerBind{ false };
     std::wstring m_initialBindPath;
+    // The file that was opened stays in the folder list even when its type
+    // (webm/mp4) is turned off for browsing. Read by the watcher thread.
+    mutable std::mutex m_keepPathMutex;
+    std::wstring m_keepPath;
     std::optional<ExplorerBindResult> m_pendingExplorerBind;
     bool m_bootDeferredHydration = false;
-
-public:
-    std::wstring m_archivePath;
 };

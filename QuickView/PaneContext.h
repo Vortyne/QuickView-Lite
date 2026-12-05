@@ -1,5 +1,5 @@
 /*
- * QuickView - Compare Mode Pane Context and State Tracking
+ * QuickView - Pane Context and State Tracking
  * Copyright (C) 2026-Present QuickView Contributors
  *
  * This program is free software: you can redistribute it and/or modify
@@ -30,29 +30,20 @@
 struct PaneContext {
     ImageResource resource;
     std::wstring path;
-    EditState editState;
     ViewState view;
     FileNavigator navigator;
     CImageLoader::ImageMetadata metadata;
     bool valid = false;
     uint64_t generationId = 0;
-
-    int CmsModeOverride = -1;
-    bool EnableSoftProofing = false;
-    std::wstring SoftProofProfilePath;
     std::shared_ptr<QuickView::RawImageFrame> currentFrame;
 
     void Reset() {
         resource.Reset();
         path.clear();
         currentFrame.reset();
-        editState.Reset();
         view.Reset();
         metadata = {};
         valid = false;
-        CmsModeOverride = -1;
-        EnableSoftProofing = false;
-        SoftProofProfilePath.clear();
         ++generationId;
     }
 };

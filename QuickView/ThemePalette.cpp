@@ -1,6 +1,5 @@
 #include "pch.h"
 #include "ThemePalette.h"
-#include "EditState.h"
 #include <algorithm>
 #include <cmath>
 
@@ -57,10 +56,7 @@ inline bool NearlyEqualColor(float r1, float g1, float b1, float r2, float g2, f
 
 // Runtime cache (updated on startup, config change, and OS theme broadcasts)
 ThemePalette s_cachedPalette = ResolveThemePalette(ThemeResolveInput{});
-bool s_cachedSystemLightTheme = false;
-bool s_systemThemeInitialized = false;
-bool s_cachedSystemColorPrevalence = false;
-bool s_colorPrevalenceInitialized = false;
+bool s_lightTheme = false;
 
 } // namespace
 
@@ -242,132 +238,12 @@ ThemePalette ResolveThemePalette(const ThemeResolveInput& input) noexcept {
     return pal;
 }
 
-void MigrateLegacyThemeConfig(
-    int& themeMode,
-    int& accentMode,
-    int accentSchemaVersion,
-    int glassTintProfile,
-    float glassCustomTintR,
-    float glassCustomTintG,
-    float glassCustomTintB,
-    float customTextR,
-    float customTextG,
-    float customTextB,
-    float customAccentR,
-    float customAccentG,
-    float customAccentB) noexcept {
-    if (accentSchemaVersion < 2) {
-        // Legacy 3-state AccentMode: 0=System, 1=Classic (-> System), 2=Custom (-> 1)
-        if (accentMode == 1) {
-            accentMode = 0;
-        } else if (accentMode == 2) {
-            accentMode = 1;
-        }
-    }
-
-    if (themeMode == 3) {
-        bool legacyIsLight = false;
-        if (glassTintProfile == 1) {
-            const float tintLuma = glassCustomTintR * 0.299f + glassCustomTintG * 0.587f + glassCustomTintB * 0.114f;
-            legacyIsLight = tintLuma > 0.5f;
-        } else {
-            const float textLuma = customTextR * 0.299f + customTextG * 0.587f + customTextB * 0.114f;
-            legacyIsLight = textLuma < 0.5f;
-        }
-        themeMode = legacyIsLight ? 2 : 1;
-
-        if (accentMode < 0) {
-            const bool isDefaultBlue =
-                NearlyEqualColor(customAccentR, customAccentG, customAccentB, 0.00f, 0.47f, 0.84f) ||
-                NearlyEqualColor(customAccentR, customAccentG, customAccentB, 0.00f, 0.60f, 1.00f) ||
-                NearlyEqualColor(customAccentR, customAccentG, customAccentB, 0.00f, 0.45f, 0.90f);
-            accentMode = isDefaultBlue ? 0 : 1;
-        }
-    }
-
-    if (themeMode < 0 || themeMode > 2) themeMode = 0;
-    if (accentMode < 0 || accentMode > 1) accentMode = 0;
-}
-
-SystemAccentPalette ReadSystemAccentPaletteFromRegistry() noexcept {
-    SystemAccentPalette out{};
-    uint8_t buffer[32] = {};
-    DWORD size = sizeof(buffer);
-    const LONG status = RegGetValueW(
-        HKEY_CURRENT_USER,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
-        L"AccentPalette",
-        RRF_RT_REG_BINARY,
-        nullptr,
-        buffer,
-        &size);
-    if (status == ERROR_SUCCESS && ParseAccentPaletteBytes(std::span<const uint8_t>(buffer, size), out)) {
-        return out;
-    }
-
-    DWORD dwmAccent = 0;
-    DWORD dwmSize = sizeof(dwmAccent);
-    const LONG dwmStatus = RegGetValueW(
-        HKEY_CURRENT_USER,
-        L"Software\\Microsoft\\Windows\\DWM",
-        L"AccentColor",
-        RRF_RT_REG_DWORD,
-        nullptr,
-        &dwmAccent,
-        &dwmSize);
-    if (dwmStatus == ERROR_SUCCESS) {
-        return DeriveFallbackPaletteFromAccent(ColorFromAbgrDword(dwmAccent));
-    }
-
-    return out;
-}
-
-bool ReadSystemAppsUseLightThemeFromRegistry(bool defaultValue) noexcept {
-    DWORD value = defaultValue ? 1u : 0u;
-    DWORD size = sizeof(value);
-    const LONG status = RegGetValueW(
-        HKEY_CURRENT_USER,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-        L"AppsUseLightTheme",
-        RRF_RT_REG_DWORD,
-        nullptr,
-        &value,
-        &size);
-    if (status != ERROR_SUCCESS) return defaultValue;
-    return value != 0;
-}
-
-bool ReadSystemDwmColorPrevalenceFromRegistry(bool defaultValue) noexcept {
-    DWORD value = defaultValue ? 1u : 0u;
-    DWORD size = sizeof(value);
-    const LONG status = RegGetValueW(
-        HKEY_CURRENT_USER,
-        L"Software\\Microsoft\\Windows\\DWM",
-        L"ColorPrevalence",
-        RRF_RT_REG_DWORD,
-        nullptr,
-        &value,
-        &size);
-    if (status != ERROR_SUCCESS) return defaultValue;
-    return value != 0;
-}
-
-void RefreshThemePalette(const AppConfig& config) noexcept {
-    s_cachedSystemLightTheme = ReadSystemAppsUseLightThemeFromRegistry(false);
-    s_systemThemeInitialized = true;
-    s_cachedSystemColorPrevalence = ReadSystemDwmColorPrevalenceFromRegistry(false);
-    s_colorPrevalenceInitialized = true;
-    const SystemAccentPalette sysAccent = (config.AccentMode == 0 || config.WindowBorderAccentMode == 0)
-        ? ReadSystemAccentPaletteFromRegistry()
-        : SystemAccentPalette{};
-
+void SetTheme(bool light) noexcept {
+    s_lightTheme = light;
     ThemeResolveInput input{};
-    input.isLight = ResolveEffectiveLightTheme(config);
-    input.accentMode = config.AccentMode;
-    input.customAccent = { config.ThemeCustomAccentR, config.ThemeCustomAccentG, config.ThemeCustomAccentB, 1.0f };
-    input.glassModalsOpacity = config.GlassModalsOpacity;
-    input.sysAccent = sysAccent;
-
+    input.isLight = light;
+    input.accentMode = 1; // fixed accent: the Lite build has no accent options
+    input.customAccent = kFallbackBorderAccent;
     s_cachedPalette = ResolveThemePalette(input);
 }
 
@@ -375,63 +251,12 @@ const ThemePalette& GetThemePalette() noexcept {
     return s_cachedPalette;
 }
 
-bool IsSystemLightThemeCached() noexcept {
-    if (!s_systemThemeInitialized) {
-        s_cachedSystemLightTheme = ReadSystemAppsUseLightThemeFromRegistry(false);
-        s_systemThemeInitialized = true;
-    }
-    return s_cachedSystemLightTheme;
+bool ResolveEffectiveLightTheme() noexcept {
+    return s_lightTheme;
 }
 
-bool IsSystemColorPrevalenceCached() noexcept {
-    if (!s_colorPrevalenceInitialized) {
-        s_cachedSystemColorPrevalence = ReadSystemDwmColorPrevalenceFromRegistry(false);
-        s_colorPrevalenceInitialized = true;
-    }
-    return s_cachedSystemColorPrevalence;
-}
-
-bool ResolveEffectiveLightTheme(const AppConfig& config) noexcept {
-    switch (config.ThemeMode) {
-        case 1: return false;
-        case 2: return true;
-        default: return IsSystemLightThemeCached();
-    }
-}
-
-uint32_t ResolveWindowBorderColorRef(
-    const ThemePalette& palette,
-    int windowBorderAccentMode,
-    bool osColorPrevalence,
-    bool isActiveWindow,
-    bool isFullScreen,
-    bool isSpotlightSlideshow) noexcept {
-    if (isFullScreen) return kDwmColorNone;
-    if (isSpotlightSlideshow) return 0x00000000u;
-    if (!isActiveWindow || windowBorderAccentMode == 2) return kDwmColorDefault;
-
-    if (windowBorderAccentMode == 0) {
-        if (!osColorPrevalence) return kDwmColorDefault;
-        return ToWin32ColorRef(palette.systemBorderAccent);
-    }
-    if (windowBorderAccentMode == 1) {
-        return ToWin32ColorRef(palette.windowBorderAccent);
-    }
-    return kDwmColorDefault;
-}
-
-uint32_t ResolveEffectiveWindowBorderColor(
-    const AppConfig& config,
-    bool isActiveWindow,
-    bool isFullScreen,
-    bool isSpotlightSlideshow) noexcept {
-    return ResolveWindowBorderColorRef(
-        s_cachedPalette,
-        config.WindowBorderAccentMode,
-        IsSystemColorPrevalenceCached(),
-        isActiveWindow,
-        isFullScreen,
-        isSpotlightSlideshow);
+uint32_t ResolveEffectiveWindowBorderColor(bool isFullScreen) noexcept {
+    return isFullScreen ? kDwmColorNone : kDwmColorDefault;
 }
 
 } // namespace QuickView::UI::Theme

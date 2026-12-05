@@ -8,7 +8,7 @@
 
 namespace QuickView {
 
-// Abstract interface for Animated Image Decoding (GIF, APNG, WebP)
+// Abstract interface for animated image decoding (GIF, APNG, WebP, AVIF, JXL, WebM, MP4)
 // Enforces Keyframe Checkpoints / Sparse Snapshots pattern.
 class IAnimationDecoder {
 public:
@@ -41,6 +41,8 @@ std::unique_ptr<IAnimationDecoder> CreateWuffsAnimator();
 std::unique_ptr<IAnimationDecoder> CreateWebPAnimator();
 std::unique_ptr<IAnimationDecoder> CreateAvifAnimator();
 std::unique_ptr<IAnimationDecoder> CreateJxlAnimator();
+std::unique_ptr<IAnimationDecoder> CreateWebmAnimator();
+std::unique_ptr<IAnimationDecoder> CreateMp4Animator();
 
 /// Extract frame 0 from an initialized animated decoder, copying into `allocator`
 /// when provided or taking ownership of frame 0's aligned pixel buffer otherwise.

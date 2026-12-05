@@ -451,7 +451,6 @@ public:
   /// [v6.5 Recursor] Get Embedded Thumbnail/Preview dimensions for RAW files
   /// Used by FastLane to decide if it should reject a huge embedded preview
   /// </summary>
-  HRESULT GetEmbeddedPreviewInfo(LPCWSTR filePath, int *width, int *height);
 
   // Helper: Create WIC bitmap from raw bits
   HRESULT CreateWICBitmapFromMemory(UINT width, UINT height, REFGUID format,
@@ -481,7 +480,6 @@ public:
                                   CancelPredicate checkCancel = {});
 
   // Direct RAW Loader API
-  HRESULT LoadRaw(LPCWSTR filePath, IWICBitmap **ppBitmap, bool forceFullDecode, ImageMetadata* pMetadata = nullptr); // libraw
 
   // [JXL Global Runner] Global thread pool singleton to avoid creation overhead for each decode
   static void *GetJxlRunner();
@@ -541,7 +539,6 @@ private:
   HRESULT
   LoadThumbJPEGFromMemory(const uint8_t *pBuf, size_t size, int targetSize,
                           ThumbData *pData); // Helper for in-memory buffers
-  HRESULT ExtractRawThumbViaLibRaw(LPCWSTR filePath, int targetSize, ThumbData *pData);
   HRESULT LoadThumbWebPFromMemory(const uint8_t *pBuf, size_t size,
                                   int targetSize,
                                   ThumbData *pData); // Helper for WebP buffers
@@ -564,11 +561,6 @@ private:
   HRESULT LoadWbmpWuffs(LPCWSTR filePath, IWICBitmap **ppBitmap,
                         CancelPredicate checkCancel = {});
 
-  // Stb Image (Legacy/Special Formats: PSD, HDR, PIC, PNM)
-  HRESULT LoadStbImage(LPCWSTR filePath, IWICBitmap **ppBitmap,
-                       bool floatFormat = false, ImageMetadata* pMetadata = nullptr); // PIC, HDR, PNM, etc.
-  // TinyEXR (OpenEXR)
-  HRESULT LoadTinyExrImage(LPCWSTR filePath, IWICBitmap **ppBitmap, ImageMetadata* pMetadata = nullptr);
 
   // NanoSVG (SVG)
   HRESULT LoadSVG(LPCWSTR filePath, IWICBitmap **ppBitmap);

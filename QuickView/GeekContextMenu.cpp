@@ -1,7 +1,7 @@
 #include "pch.h"
 #include "GeekContextMenu.h"
 #include "RenderEngine.h"
-#include "EditState.h"
+#include "ThemePalette.h"
 #include "SystemInfo.h"
 #include "GeekGlass.h"
 #include "CompositionEngine.h"
@@ -15,7 +15,13 @@ extern class CRenderEngine* g_pRenderEngine;
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
 
-extern AppConfig g_config;
+// Fixed menu look (the Lite build has no settings for these).
+namespace {
+constexpr bool kMenuAnimations = false; // menus appear instantly
+constexpr bool kRoundedCorners = true;
+constexpr float kMenuOpacity = 1.0f;  // master opacity of the tint film
+constexpr float kMenuTintAlpha = 0.90f; // ~90% solid: readable over any image
+}
 extern CompositionEngine* g_compEngine;
 extern float g_uiScale;
 
@@ -115,13 +121,7 @@ void GeekContextMenu::EnsureClassRegistered() {
 // MenuBackdropStyle: 0=Acrylic, 1=Mica, 2=Mica Alt  (matches Settings UI)
 // ============================================================
 int GeekContextMenu::ResolveSystemBackdropType() {
-    if (!g_config.EnableGeekGlass) return DWMSBT_NONE;
-    switch (g_config.MenuBackdropStyle) {
-    case 1:  return DWMSBT_MAINWINDOW;      // Mica
-    case 2:  return DWMSBT_TABBEDWINDOW;    // Mica Alt
-    case 0:
-    default: return DWMSBT_TRANSIENTWINDOW; // Acrylic — preferred for transient flyouts
-    }
+    return DWMSBT_TRANSIENTWINDOW; // Acrylic — preferred for transient flyouts
 }
 
 // ============================================================
@@ -140,7 +140,7 @@ void GeekContextMenu::ShowMenu(HWND parent, int sx, int sy,
     menu->m_actions = std::move(actions);
     menu->m_items = std::move(items);
     menu->m_stringCache = std::move(stringCache);
-    menu->m_isLight = IsLightThemeActive();
+    menu->m_isLight = QuickView::UI::Theme::ResolveEffectiveLightTheme();
     menu->m_isTouch = isTouch;
     menu->m_originPt = { sx, sy };
 
@@ -172,7 +172,7 @@ void GeekContextMenu::ShowMenu(HWND parent, int sx, int sy,
     // Owned popup: parent as owner keeps z-order above the app without stealing
     // taskbar identity. WS_EX_NOREDIRECTIONBITMAP is mandatory for DComp + system backdrop.
     // Start 10px below target for the slide-up entrance animation.
-    const int startY = g_config.GlassUIAnimations ? (y + 10) : y;
+    const int startY = kMenuAnimations ? (y + 10) : y;
     menu->m_hwnd = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
         CLASS_NAME, nullptr, WS_POPUP,
@@ -194,14 +194,14 @@ void GeekContextMenu::ShowMenu(HWND parent, int sx, int sy,
     menu->ApplyWindowRegion();
 
     // Prime first frame before the window is visible to avoid a transparent flash.
-    menu->m_animT = g_config.GlassUIAnimations ? 0.0f : 1.0f;
-    menu->m_animating = g_config.GlassUIAnimations;
+    menu->m_animT = kMenuAnimations ? 0.0f : 1.0f;
+    menu->m_animating = kMenuAnimations;
     if (menu->m_animating) menu->m_animStart = std::chrono::steady_clock::now();
     menu->RenderAndUI();
 
+    menu->m_hasBackdrop = menu->ApplyBackdrop(); // before showing: no re-composite after it appears
     ShowWindow(menu->m_hwnd, SW_SHOW);
     SetForegroundWindow(menu->m_hwnd);
-    menu->m_hasBackdrop = menu->ApplyBackdrop();
     menu->ArmDismissGrace();
 
     SetCapture(menu->m_hwnd);
@@ -242,7 +242,7 @@ void GeekContextMenu::ShowSubmenuPopup(HWND parent, int sx, int sy,
     sub->m_targetX = x;
     sub->m_targetY = y;
 
-    const int startY = g_config.GlassUIAnimations ? (y + 10) : y;
+    const int startY = kMenuAnimations ? (y + 10) : y;
     sub->m_hwnd = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
         CLASS_NAME, nullptr, WS_POPUP,
@@ -262,8 +262,8 @@ void GeekContextMenu::ShowSubmenuPopup(HWND parent, int sx, int sy,
     sub->ApplyWindowChrome();
     sub->ApplyWindowRegion();
 
-    sub->m_animT = g_config.GlassUIAnimations ? 0.0f : 1.0f;
-    sub->m_animating = g_config.GlassUIAnimations;
+    sub->m_animT = kMenuAnimations ? 0.0f : 1.0f;
+    sub->m_animating = kMenuAnimations;
     if (sub->m_animating) sub->m_animStart = std::chrono::steady_clock::now();
     sub->RenderAndUI();
 
@@ -272,9 +272,9 @@ void GeekContextMenu::ShowSubmenuPopup(HWND parent, int sx, int sy,
     parentMenu->GetRoot()->ArmDismissGrace();
     rawSub->ArmDismissGrace();
 
+    rawSub->m_hasBackdrop = rawSub->ApplyBackdrop();
     ShowWindow(rawSub->m_hwnd, SW_SHOW);
     SetForegroundWindow(rawSub->m_hwnd);
-    rawSub->m_hasBackdrop = rawSub->ApplyBackdrop();
     if (rawSub->m_animating) SetTimer(rawSub->m_hwnd, TIMER_ANIM, 16, nullptr);
 }
 
@@ -297,9 +297,13 @@ void GeekContextMenu::DismissAll(UINT cmdId) {
 void GeekContextMenu::ApplyWindowChrome() {
     if (!m_hwnd) return;
 
+    // No DWM show/hide fade: the menu should appear the instant it is asked for.
+    BOOL noTransitions = TRUE;
+    DwmSetWindowAttribute(m_hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &noTransitions, sizeof(noTransitions));
+
     const bool shadowsEnabled =
         (QuickView::UI::GeekGlass::GetGlobalThemeConfig().shadowOpacity > 0.005f);
-    const bool wantsBackdrop = g_config.EnableGeekGlass;
+    const bool wantsBackdrop = true;
 
     // System backdrop and DWM drop-shadow both require the frame to be extended.
     // Never set DWMNCRP_DISABLED while a backdrop is requested — that kills Mica/Acrylic.
@@ -316,7 +320,7 @@ void GeekContextMenu::ApplyWindowChrome() {
 
 void GeekContextMenu::ApplyWindowRegion() {
     if (!m_hwnd || !SystemInfo::IsWindows11OrGreater()) return;
-    DWORD preference = g_config.RoundedCorners ? DWMWCP_ROUND : DWMWCP_DONOTROUND;
+    DWORD preference = kRoundedCorners ? DWMWCP_ROUND : DWMWCP_DONOTROUND;
     DwmSetWindowAttribute(m_hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &preference, sizeof(preference));
 }
 
@@ -453,7 +457,7 @@ bool GeekContextMenu::ApplyBackdrop() {
     DwmExtendFrameIntoClientArea(m_hwnd, &margins);
 
     const bool isWin11 = SystemInfo::IsWindows11OrGreater();
-    if (isWin11 && g_config.EnableGeekGlass) {
+    if (isWin11) {
         int backdrop = ResolveSystemBackdropType();
         HRESULT hr = DwmSetWindowAttribute(m_hwnd, DWMWA_SYSTEMBACKDROP_TYPE,
                                            &backdrop, sizeof(backdrop));
@@ -465,27 +469,22 @@ bool GeekContextMenu::ApplyBackdrop() {
 
     // Win10 / fallback: undocumented acrylic via SetWindowCompositionAttribute.
     // Works on non-layered WS_EX_NOREDIRECTIONBITMAP popups when content has alpha.
-    if (g_config.EnableGeekGlass) {
-        auto fn = GetSWCA();
-        if (fn) {
-            ACCENT_POLICY accent = {};
-            accent.nAccentState = ACCENT_ENABLE_ACRYLICBLURBEHIND;
-            // GradientColor is ABGR: low alpha keeps blur dominant, tint subtle.
-            accent.nColor = m_isLight ? 0x0AF0F0F0 : 0x0A101018;
-            accent.nFlags = 0;
-            WINCOMPATTRDATA data = {};
-            data.nAttribute = 19; // WCA_ACCENT_POLICY
-            data.pvData = &accent;
-            data.cbData = sizeof(accent);
-            if (fn(m_hwnd, &data)) return true;
+    auto fn = GetSWCA();
+    if (fn) {
+        ACCENT_POLICY accent = {};
+        accent.nAccentState = ACCENT_ENABLE_ACRYLICBLURBEHIND;
+        // GradientColor is ABGR: low alpha keeps blur dominant, tint subtle.
+        accent.nColor = m_isLight ? 0x0AF0F0F0 : 0x0A101018;
+        accent.nFlags = 0;
+        WINCOMPATTRDATA data = {};
+        data.nAttribute = 19; // WCA_ACCENT_POLICY
+        data.pvData = &accent;
+        data.cbData = sizeof(accent);
+        if (fn(m_hwnd, &data)) return true;
 
-            // Last resort: classic blur-behind.
-            accent.nAccentState = ACCENT_ENABLE_BLURBEHIND;
-            if (fn(m_hwnd, &data)) return true;
-        }
-    } else if (isWin11) {
-        int none = DWMSBT_NONE;
-        DwmSetWindowAttribute(m_hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &none, sizeof(none));
+        // Last resort: classic blur-behind.
+        accent.nAccentState = ACCENT_ENABLE_BLURBEHIND;
+        if (fn(m_hwnd, &data)) return true;
     }
 
     return false;
@@ -582,8 +581,12 @@ void GeekContextMenu::CreateResources() {
     m_d2dContext->CreateSolidColorBrush(textClr, &m_textBrush);
 
     D2D1_COLOR_F hoverClr = tp.accentFill;
-    hoverClr.a = L ? 0.12f : 0.15f;
+    hoverClr.a = L ? 0.18f : 0.24f;
     m_d2dContext->CreateSolidColorBrush(hoverClr, &m_hoverBrush);
+    // Solid outline so the highlighted entry is obvious over any image.
+    D2D1_COLOR_F outlineClr = tp.accentText;
+    outlineClr.a = 1.0f;
+    m_d2dContext->CreateSolidColorBrush(outlineClr, &m_hoverOutlineBrush);
 
     m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, L ? 0.55f : 0.14f), &m_bevelLightBrush);
     m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, L ? 0.22f : 0.40f), &m_bevelDarkBrush);
@@ -620,7 +623,7 @@ void GeekContextMenu::DiscardResources() {
     m_itemFont.Reset(); m_shortcutFont.Reset(); m_actionFont.Reset();
     m_diagBrush.Reset();
     m_textBrush.Reset(); m_dimBrush.Reset(); m_disabledBrush.Reset();
-    m_hoverBrush.Reset(); m_dangerBrush.Reset(); m_dangerTextBrush.Reset();
+    m_hoverBrush.Reset(); m_hoverOutlineBrush.Reset(); m_dangerBrush.Reset(); m_dangerTextBrush.Reset();
     m_accentBrush.Reset(); m_sepBrush.Reset();
     m_bevelLightBrush.Reset(); m_bevelDarkBrush.Reset();
     m_capsuleBrush.Reset(); m_capsuleBorderBrush.Reset();
@@ -737,6 +740,8 @@ void GeekContextMenu::RenderActionRow() {
                 m_d2dContext->FillRoundedRectangle(hr, m_dangerBrush.Get());
             else
                 m_d2dContext->FillRoundedRectangle(hr, m_hoverBrush.Get());
+            m_d2dContext->DrawRoundedRectangle(hr,
+                btn.isDanger ? static_cast<ID2D1Brush*>(m_dangerTextBrush.Get()) : m_hoverOutlineBrush.Get(), 1.5f);
         }
 
         float cx = (r.left + r.right) / 2;
@@ -826,6 +831,8 @@ void GeekContextMenu::RenderItem(const GeekMenuItem& item, int index) {
             m_d2dContext->FillRoundedRectangle(rr, m_dangerBrush.Get());
         else
             m_d2dContext->FillRoundedRectangle(rr, m_hoverBrush.Get());
+        m_d2dContext->DrawRoundedRectangle(rr,
+            item.isDanger ? static_cast<ID2D1Brush*>(m_dangerTextBrush.Get()) : m_hoverOutlineBrush.Get(), 1.5f);
     }
 
     ID2D1SolidColorBrush* tb = item.isEnabled ? m_textBrush.Get() : m_disabledBrush.Get();
@@ -890,7 +897,7 @@ void GeekContextMenu::RenderSeparator(float y) {
 }
 
 float GeekContextMenu::GetDwmCornerRadiusDIP() const {
-    if (!SystemInfo::IsWindows11OrGreater() || !g_config.RoundedCorners) return 0.0f;
+    if (!SystemInfo::IsWindows11OrGreater() || !kRoundedCorners) return 0.0f;
     float physicalRadius = CORNER_R * m_monitorDpiScale;
     return (m_scale > 0.0f) ? (physicalRadius / m_scale) : CORNER_R;
 }
@@ -1094,7 +1101,7 @@ bool GeekContextMenu::ShouldSuppressDismiss() const {
 // Animation
 // ============================================================
 void GeekContextMenu::StartAnimation() {
-    if (!g_config.GlassUIAnimations) {
+    if (!kMenuAnimations) {
         m_animating = false;
         m_animT = 1.0f;
         RenderAndUI();
@@ -1181,7 +1188,8 @@ void GeekContextMenu::RenderAndUI() {
     auto config = QuickView::UI::GeekGlass::GetGlobalThemeConfig();
     // Density slider → master opacity of the tint film over the system backdrop.
     // When using Mica or Mica Alt (MenuBackdropStyle != 0), tint film opacity is forced to 0.
-    config.opacity = (g_config.MenuBackdropStyle != 0) ? 0.0f : std::clamp(g_config.GlassMenusOpacity / 100.0f, 0.0f, 1.0f);
+    config.opacity = kMenuOpacity;
+    config.tintAlpha = kMenuTintAlpha;
     config.panelBounds = D2D1::RectF(0, 0, dipW, dipH);
     config.cornerRadius = GetDwmCornerRadiusDIP();
     config.track = QuickView::UI::GeekGlass::RenderTrack::TrackB_DWM;

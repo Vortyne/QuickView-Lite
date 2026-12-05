@@ -407,7 +407,7 @@ private:
     
     // [Phase 4] Job Object: auto-kill all worker subprocesses on main process exit
     HANDLE m_workerJobObject = nullptr;
-    
+
     // [Phase 4.1] Pass Worker reference for local activeWorkerProcess tracking to prevent zombie races
     HRESULT FullDecodeAndCacheLOD(
         Worker &worker, const JobInfo &job, QuickView::RawImageFrame &outTile,

@@ -8,14 +8,11 @@
 namespace QuickView {
 
 // ============================================================================
-// Extension lists — single source of truth
+// Extension lists: the single source of truth
 // ============================================================================
-// Every extension appears in EXACTLY ONE segment below. The public lists
-// (SUPPORTED_EXTENSIONS, RAW_EXTENSIONS) are assembled from the segments at
-// compile time via consteval concatenation, so the segments can never drift
-// apart. All helpers are constexpr and allocation-free (zero-cost: they
-// compile down to the same comparisons the old hand-written checks did).
-// Extensions are ASCII by definition, so case folding is a constexpr A-Z map.
+// Each extension appears in exactly one segment. The public lists are put
+// together at compile time, so they cannot drift apart. Every helper is
+// constexpr and allocation-free.
 
 namespace detail {
 
@@ -27,84 +24,43 @@ consteval auto Concat(const std::array<std::wstring_view, Ns>&... lists) {
     return result;
 }
 
-// Standard raster formats
-inline constexpr std::array<std::wstring_view, 12> STANDARD_EXTENSIONS = {
-    L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".bmp", L".dib", L".gif",
-    L".tif", L".tiff", L".ico", L".cur"
+// Core formats: JPEG, PNG/APNG, BMP, GIF, WebP
+inline constexpr std::array<std::wstring_view, 10> STANDARD_EXTENSIONS = {
+    L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".apng", L".bmp", L".dib", L".gif", L".webp"
 };
 
-// Web / Modern formats
-inline constexpr std::array<std::wstring_view, 9> WEB_MODERN_EXTENSIONS = {
-    L".webp", L".avif", L".avifs", L".heic", L".heif", L".svg", L".svgz", L".jxl", L".apng"
+// Extra formats: AVIF and JPEG XL (native decoders), TIFF/ICO/HEIC (WIC)
+inline constexpr std::array<std::wstring_view, 10> EXTRA_EXTENSIONS = {
+    L".avif", L".avifs", L".jxl", L".tif", L".tiff", L".ico", L".cur", L".heic", L".heif", L".hif"
 };
 
-// Professional / HDR / Legacy formats
-inline constexpr std::array<std::wstring_view, 25> PRO_LEGACY_EXTENSIONS = {
-    L".exr", L".hdr", L".pic", L".psd", L".psb", L".tga", L".icb", L".vda", L".vst", L".pcx", L".qoi",
-    L".wbmp", L".pam", L".pbm", L".pgm", L".ppm", L".pnm", L".wdp", L".hdp", L".jxr", L".hif",
-    L".wmf", L".emf", L".wmz", L".emz"
-};
-
-// Camera RAW formats that QuickView browses (LibRaw-decoded, part of
-// SUPPORTED_EXTENSIONS)
-inline constexpr std::array<std::wstring_view, 22> CAMERA_RAW_EXTENSIONS = {
-    L".arw", L".cr2", L".cr3", L".crw", L".dng", L".nef", L".orf", L".raf", L".rw2", L".srw", L".x3f",
-    L".mrw", L".mos", L".kdc", L".dcr", L".sr2", L".pef", L".erf", L".3fr", L".mef", L".nrw", L".raw"
-};
-
-// Additional RAW extensions recognized for classification/decode-routing but
-// not browsed in folder playlists (rare stills, digital-back and cine formats;
-// reachable via Open dialog "All Files", drag-drop or the command line)
-inline constexpr std::array<std::wstring_view, 21> EXTENDED_RAW_EXTENSIONS = {
-    L".ari", L".bay", L".braw", L".cap", L".data", L".dcs", L".drf", L".eip", L".fff", L".gpr",
-    L".iiq", L".k25", L".mdc", L".obm", L".ptx", L".pxn", L".r3d", L".rwl", L".rwz", L".srf", L".sti"
-};
-
-// Archive container formats browsed via the VFS
-inline constexpr std::array<std::wstring_view, 4> ARCHIVE_EXTENSIONS_SEG = {
-    L".cbz", L".zip", L".cbr", L".rar"
-};
-
-// Document formats opened explicitly directly into Multi-Page Book Mode
-// (never mixed into normal folder image scans or playlists)
-inline constexpr std::array<std::wstring_view, 2> DOCUMENT_EXTENSIONS_SEG = {
-    L".pdf", L".ai"
-};
+// Silent video loops, audio ignored: WebM (libwebm + libvpx/dav1d) and
+// MP4 (Media Foundation). Folder lists include them only when turned on.
+inline constexpr std::array<std::wstring_view, 1> WEBM_EXTENSIONS = { L".webm" };
+inline constexpr std::array<std::wstring_view, 1> MP4_EXTENSIONS = { L".mp4" };
+inline constexpr auto VIDEO_EXTENSIONS = Concat(WEBM_EXTENSIONS, MP4_EXTENSIONS);
 
 } // namespace detail
 
-// Everything QuickView can open from a folder scan
+// Everything QuickView Lite can open
 inline constexpr auto SUPPORTED_EXTENSIONS = detail::Concat(
-    detail::STANDARD_EXTENSIONS, detail::WEB_MODERN_EXTENSIONS, detail::PRO_LEGACY_EXTENSIONS,
-    detail::CAMERA_RAW_EXTENSIONS, detail::ARCHIVE_EXTENSIONS_SEG);
+    detail::STANDARD_EXTENSIONS, detail::EXTRA_EXTENSIONS, detail::VIDEO_EXTENSIONS);
 
-// Every extension QuickView can decode and associate (includes extended/cinema RAWs & documents)
+// "Set as default viewer" never claims .mp4: most MP4s are real videos with sound.
 inline constexpr auto ALL_ASSOCIABLE_EXTENSIONS = detail::Concat(
-    detail::STANDARD_EXTENSIONS, detail::WEB_MODERN_EXTENSIONS, detail::PRO_LEGACY_EXTENSIONS,
-    detail::CAMERA_RAW_EXTENSIONS, detail::EXTENDED_RAW_EXTENSIONS,
-    detail::ARCHIVE_EXTENSIONS_SEG, detail::DOCUMENT_EXTENSIONS_SEG);
+    detail::STANDARD_EXTENSIONS, detail::EXTRA_EXTENSIONS, detail::WEBM_EXTENSIONS);
 
-// Archive + document formats displayed together under the Archives/Documents category
-inline constexpr auto ARCHIVE_AND_DOCUMENT_EXTENSIONS = detail::Concat(
-    detail::ARCHIVE_EXTENSIONS_SEG, detail::DOCUMENT_EXTENSIONS_SEG);
-
-// Every extension classified as camera RAW (decode-routing, RAW toggles, etc.)
-inline constexpr auto RAW_EXTENSIONS = detail::Concat(
-    detail::CAMERA_RAW_EXTENSIONS, detail::EXTENDED_RAW_EXTENSIONS);
-
-// Archive container formats (VFS)
-inline constexpr auto ARCHIVE_EXTENSIONS = detail::ARCHIVE_EXTENSIONS_SEG;
-
-// Explicit-open document formats
-inline constexpr auto DOCUMENT_EXTENSIONS = detail::DOCUMENT_EXTENSIONS_SEG;
+// Which video types folder lists (navigation) include; set from the settings.
+struct BrowseOptions {
+    bool webm = false;
+    bool mp4 = false;
+};
+inline BrowseOptions g_browseOptions;
 
 enum class AssocExtCategory : uint8_t {
     Standard = 0,
-    WebModern,
-    ProLegacy,
-    CameraRaw,
-    ExtendedRaw,
-    Archive,
+    Extra,
+    Video,
     Count
 };
 
@@ -125,66 +81,14 @@ constexpr bool ExtEqualsIgnoreCase(std::wstring_view a, std::wstring_view b) {
     return true;
 }
 
-// Extension of a plain or VFS path ("dir\a.CR3" -> ".CR3", "a.zip|0|b.png" ->
-// ".png"), empty if none. A dot inside a directory name does not count.
+// Extension of a path ("dir\a.PNG" -> ".PNG"), empty if none.
+// A dot inside a directory name does not count.
 constexpr std::wstring_view ExtensionOf(std::wstring_view path) {
     const std::size_t dot = path.find_last_of(L'.');
     if (dot == std::wstring_view::npos) return {};
-    const std::size_t sep = path.find_last_of(L"\\/|");
+    const std::size_t sep = path.find_last_of(L"\\/");
     if (sep != std::wstring_view::npos && sep > dot) return {};
     return path.substr(dot);
-}
-
-constexpr bool IsRawExtension(std::wstring_view ext) {
-    for (const auto& raw : RAW_EXTENSIONS) {
-        if (ExtEqualsIgnoreCase(ext, raw)) return true;
-    }
-    return false;
-}
-
-constexpr bool IsRawPath(std::wstring_view path) {
-    return IsRawExtension(ExtensionOf(path));
-}
-
-// HEIF family (camera .hif plus .heic/.heif); the extensions live in their
-// support segments above — this checks the family without a duplicate list.
-constexpr bool IsHeifExtension(std::wstring_view ext) {
-    return ExtEqualsIgnoreCase(ext, L".heic") || ExtEqualsIgnoreCase(ext, L".heif")
-        || ExtEqualsIgnoreCase(ext, L".hif");
-}
-
-constexpr bool IsHeifPath(std::wstring_view path) {
-    return IsHeifExtension(ExtensionOf(path));
-}
-
-constexpr bool IsArchiveExtension(std::wstring_view ext) {
-    for (const auto& a : ARCHIVE_EXTENSIONS) {
-        if (ExtEqualsIgnoreCase(ext, a)) return true;
-    }
-    return false;
-}
-
-constexpr bool IsArchivePath(std::wstring_view path) {
-    return IsArchiveExtension(ExtensionOf(path));
-}
-
-constexpr bool IsDocumentExtension(std::wstring_view ext) {
-    for (const auto& d : DOCUMENT_EXTENSIONS) {
-        if (ExtEqualsIgnoreCase(ext, d)) return true;
-    }
-    return false;
-}
-
-constexpr bool IsDocumentPath(std::wstring_view path) {
-    return IsDocumentExtension(ExtensionOf(path));
-}
-
-constexpr bool IsNonImageDocumentExtension(std::wstring_view ext) {
-    return IsArchiveExtension(ext) || IsDocumentExtension(ext);
-}
-
-constexpr bool IsNonImageDocumentPath(std::wstring_view path) {
-    return IsNonImageDocumentExtension(ExtensionOf(path));
 }
 
 constexpr bool IsSupportedExtension(std::wstring_view ext) {
@@ -194,72 +98,9 @@ constexpr bool IsSupportedExtension(std::wstring_view ext) {
     return false;
 }
 
-// Folder slideshow playlist: every browsable image except archive containers
+// Folder playlist: every supported file
 constexpr bool IsPlaylistImageExtension(std::wstring_view ext) {
-    return IsSupportedExtension(ext) && !IsArchiveExtension(ext);
-}
-
-// ============================================================================
-// RAW+JPEG pairing policy
-// ============================================================================
-// The out-of-camera *rendered* stills that legitimately sit next to a RAW (the
-// visible half of a RAW+JPEG pair). Deliberately a curated WHITELIST of what
-// cameras actually write, NOT "everything that isn't RAW": no camera writes a
-// .png/.psd/.svg beside a RAW, so a same-name file of such a type comes from
-// some other software (an export, an edit, a generated file) and a RAW must
-// never be hidden behind it.
-// JPEG family: every camera writes .JPG; .JPEG appears via software.
-// HEIF family: Canon/Nikon/Sony/Fujifilm write .HIF to the card; Apple and
-// newer Panasonic use .HEIC; .HEIF covers generic/Hasselblad HEIF. Excluded on
-// purpose: TIFF (no modern camera captures it -- it only appears via in-camera
-// RAW development, so a same-name .tif is a RAW-derived export) and Panasonic
-// HLG .HSP (not in SUPPORTED_EXTENSIONS, so QuickView cannot display it).
-inline constexpr std::array<std::wstring_view, 5> RENDERED_PAIR_EXTENSIONS = {
-    L".jpg", L".jpeg", L".heic", L".heif", L".hif"
-};
-
-// Can this extension be the visible (rendered) half of a RAW+JPEG pair?
-constexpr bool IsRenderedPairExtension(std::wstring_view ext) {
-    for (const auto& r : RENDERED_PAIR_EXTENSIONS) {
-        if (ExtEqualsIgnoreCase(ext, r)) return true;
-    }
-    return false;
-}
-
-// Compile-time regression tests (zero runtime cost)
-static_assert(SUPPORTED_EXTENSIONS.size() == 72);
-static_assert(ALL_ASSOCIABLE_EXTENSIONS.size() == 95);
-static_assert(RAW_EXTENSIONS.size() == 43);
-static_assert(IsRawExtension(L".crw"));   // was missing from main.cpp's IsRawFile
-static_assert(IsRawExtension(L".CR3"));   // case-insensitive
-static_assert(!IsRawExtension(L".jpg"));
-static_assert(!IsRawExtension(L""));
-static_assert(IsRawPath(L"C:\\Photos\\IMG_0001.NEF"));
-static_assert(!IsRawPath(L"C:\\dir.raw\\readme"));
-static_assert(ExtensionOf(L"C:\\a\\manga.cbz|12|page01.png") == L".png");
-static_assert(IsHeifExtension(L".HIF"));
-static_assert(IsArchivePath(L"C:\\comics\\manga.CBZ"));
-static_assert(IsRenderedPairExtension(L".JPG"));
-static_assert(!IsRenderedPairExtension(L".tif"));  // TIFF is a RAW-derived export
-static_assert(!IsRenderedPairExtension(L".png")); // not camera-written beside a RAW
-static_assert(IsPlaylistImageExtension(L".JPG"));
-static_assert(IsPlaylistImageExtension(L".CR3"));
-static_assert(!IsPlaylistImageExtension(L".zip"));
-static_assert(IsDocumentExtension(L".PDF"));
-static_assert(IsDocumentPath(L"C:\\docs\\manual.pdf"));
-static_assert(!IsPlaylistImageExtension(L".pdf"));
-static_assert(!IsSupportedExtension(L".pdf"));
-
-constexpr std::span<const std::wstring_view> GetExtensionsByCategory(AssocExtCategory cat) {
-    switch (cat) {
-        case AssocExtCategory::Standard:    return detail::STANDARD_EXTENSIONS;
-        case AssocExtCategory::WebModern:   return detail::WEB_MODERN_EXTENSIONS;
-        case AssocExtCategory::ProLegacy:   return detail::PRO_LEGACY_EXTENSIONS;
-        case AssocExtCategory::CameraRaw:   return detail::CAMERA_RAW_EXTENSIONS;
-        case AssocExtCategory::ExtendedRaw: return detail::EXTENDED_RAW_EXTENSIONS;
-        case AssocExtCategory::Archive:     return ARCHIVE_AND_DOCUMENT_EXTENSIONS;
-        default:                            return {};
-    }
+    return IsSupportedExtension(ext);
 }
 
 constexpr bool IsAssociableExtension(std::wstring_view ext) {
@@ -269,21 +110,43 @@ constexpr bool IsAssociableExtension(std::wstring_view ext) {
     return false;
 }
 
+// Folder lists: supported, minus the video types that are turned off.
+inline bool IsBrowsableExtension(std::wstring_view ext) {
+    if (!IsSupportedExtension(ext)) return false;
+    for (const auto& v : detail::WEBM_EXTENSIONS) if (ExtEqualsIgnoreCase(ext, v)) return g_browseOptions.webm;
+    for (const auto& v : detail::MP4_EXTENSIONS) if (ExtEqualsIgnoreCase(ext, v)) return g_browseOptions.mp4;
+    return true;
+}
+
+constexpr bool IsVideoExtension(std::wstring_view ext) {
+    for (const auto& v : detail::VIDEO_EXTENSIONS) {
+        if (ExtEqualsIgnoreCase(ext, v)) return true;
+    }
+    return false;
+}
+
+constexpr bool IsVideoPath(std::wstring_view path) {
+    return IsVideoExtension(ExtensionOf(path));
+}
+
 constexpr AssocExtCategory GetCategoryOfExtension(std::wstring_view ext) {
-    for (const auto& s : detail::STANDARD_EXTENSIONS)      if (ExtEqualsIgnoreCase(ext, s)) return AssocExtCategory::Standard;
-    for (const auto& s : detail::WEB_MODERN_EXTENSIONS)    if (ExtEqualsIgnoreCase(ext, s)) return AssocExtCategory::WebModern;
-    for (const auto& s : detail::PRO_LEGACY_EXTENSIONS)    if (ExtEqualsIgnoreCase(ext, s)) return AssocExtCategory::ProLegacy;
-    for (const auto& s : detail::CAMERA_RAW_EXTENSIONS)    if (ExtEqualsIgnoreCase(ext, s)) return AssocExtCategory::CameraRaw;
-    for (const auto& s : detail::EXTENDED_RAW_EXTENSIONS)  if (ExtEqualsIgnoreCase(ext, s)) return AssocExtCategory::ExtendedRaw;
-    for (const auto& s : detail::ARCHIVE_EXTENSIONS_SEG)   if (ExtEqualsIgnoreCase(ext, s)) return AssocExtCategory::Archive;
-    for (const auto& s : detail::DOCUMENT_EXTENSIONS_SEG)  if (ExtEqualsIgnoreCase(ext, s)) return AssocExtCategory::Archive;
+    for (const auto& s : detail::STANDARD_EXTENSIONS) if (ExtEqualsIgnoreCase(ext, s)) return AssocExtCategory::Standard;
+    for (const auto& s : detail::EXTRA_EXTENSIONS)    if (ExtEqualsIgnoreCase(ext, s)) return AssocExtCategory::Extra;
+    for (const auto& s : detail::VIDEO_EXTENSIONS)    if (ExtEqualsIgnoreCase(ext, s)) return AssocExtCategory::Video;
     return AssocExtCategory::Count;
 }
 
-static_assert(GetCategoryOfExtension(L".JPG") == AssocExtCategory::Standard);
-static_assert(GetCategoryOfExtension(L".braw") == AssocExtCategory::ExtendedRaw);
-static_assert(GetCategoryOfExtension(L".zip") == AssocExtCategory::Archive);
-static_assert(IsAssociableExtension(L".r3d"));
+// Compile-time regression tests (zero runtime cost)
+static_assert(SUPPORTED_EXTENSIONS.size() == 22);
+static_assert(ALL_ASSOCIABLE_EXTENSIONS.size() == 21);
+static_assert(IsVideoPath(L"C:\\clips\\loop.mp4"));
+static_assert(IsPlaylistImageExtension(L".JPG"));
+static_assert(IsPlaylistImageExtension(L".webm"));
+static_assert(!IsPlaylistImageExtension(L".cr3"));
+static_assert(!IsSupportedExtension(L".pdf"));
+static_assert(IsVideoPath(L"C:\\clips\\loop.WEBM"));
+static_assert(ExtensionOf(L"C:\\dir.png\\readme") == L"");
+static_assert(GetCategoryOfExtension(L".JXL") == AssocExtCategory::Extra);
 
 namespace detail {
 inline void AppendCommaSeparatedExts(std::wstring& out, std::span<const std::wstring_view> exts) {
@@ -294,100 +157,12 @@ inline void AppendCommaSeparatedExts(std::wstring& out, std::span<const std::wst
 }
 } // namespace detail
 
-// Safe recommended preset: standard + web/modern formats (20 formats, excludes .zip/.rar)
+// Default association set: every supported format
 inline std::wstring GetRecommendedAssocExtensionsString() {
     std::wstring result;
     result.reserve(160);
-    detail::AppendCommaSeparatedExts(result, detail::STANDARD_EXTENSIONS);
-    detail::AppendCommaSeparatedExts(result, detail::WEB_MODERN_EXTENSIONS);
+    detail::AppendCommaSeparatedExts(result, SUPPORTED_EXTENSIONS);
     return result;
-}
-
-// All image, RAW & comic archive formats (90 formats: 88 images/RAW + .cbz/.cbr, excludes .zip/.rar)
-inline std::wstring GetAllImagesAssocExtensionsString() {
-    std::wstring result;
-    result.reserve(540);
-    detail::AppendCommaSeparatedExts(result, detail::STANDARD_EXTENSIONS);
-    detail::AppendCommaSeparatedExts(result, detail::WEB_MODERN_EXTENSIONS);
-    detail::AppendCommaSeparatedExts(result, detail::PRO_LEGACY_EXTENSIONS);
-    detail::AppendCommaSeparatedExts(result, detail::CAMERA_RAW_EXTENSIONS);
-    detail::AppendCommaSeparatedExts(result, detail::EXTENDED_RAW_EXTENSIONS);
-    static constexpr std::array<std::wstring_view, 2> kComicArchives = { L".cbz", L".cbr" };
-    detail::AppendCommaSeparatedExts(result, kComicArchives);
-    return result;
-}
-
-// Photo + Camera RAW preset (Standard + WebModern + CameraRaw + ExtendedRaw)
-inline std::wstring GetPhotoAndRawAssocExtensionsString() {
-    std::wstring result;
-    result.reserve(384);
-    detail::AppendCommaSeparatedExts(result, detail::STANDARD_EXTENSIONS);
-    detail::AppendCommaSeparatedExts(result, detail::WEB_MODERN_EXTENSIONS);
-    detail::AppendCommaSeparatedExts(result, detail::CAMERA_RAW_EXTENSIONS);
-    detail::AppendCommaSeparatedExts(result, detail::EXTENDED_RAW_EXTENSIONS);
-    return result;
-}
-
-// Generate the COMDLG double-null-terminated filter string directly from
-// ALL_ASSOCIABLE_EXTENSIONS and AssocExtCategory (single source of truth).
-inline std::wstring GetSupportedExtensionsFilter(
-    std::span<const wchar_t* const> categoryLabels = {},
-    const wchar_t* allSupportedLabel = L"All Supported Files",
-    const wchar_t* allFilesLabel = L"All Files") {
-    static constexpr std::array<const wchar_t*, static_cast<size_t>(AssocExtCategory::Count)> kDefaultCatLabels = {
-        L"Standard Raster",
-        L"Modern & Vector",
-        L"Pro / HDR / Legacy",
-        L"Camera RAW",
-        L"Extended / Cinema RAW",
-        L"Documents, Comics & Archives",
-    };
-
-    std::wstring filter;
-    filter.reserve(1536);
-
-    auto appendFilterGroup = [&](const wchar_t* label, std::span<const std::wstring_view> exts) {
-        if (!label || !*label || exts.empty()) return;
-        constexpr size_t kMaxPreviewExts = 6u;
-        filter.append(label);
-        filter.append(L" (");
-        const size_t previewCount = (std::min)(exts.size(), kMaxPreviewExts);
-        for (size_t i = 0; i < previewCount; ++i) {
-            if (i > 0) filter.append(L"; ");
-            filter.push_back(L'*');
-            filter.append(exts[i]);
-        }
-        if (exts.size() > kMaxPreviewExts) {
-            filter.append(L"; ...");
-        }
-        filter.push_back(L')');
-        filter.push_back(L'\0');
-        for (size_t i = 0; i < exts.size(); ++i) {
-            if (i > 0) filter.push_back(L';');
-            filter.push_back(L'*');
-            filter.append(exts[i]);
-        }
-        filter.push_back(L'\0');
-    };
-
-    appendFilterGroup((allSupportedLabel && *allSupportedLabel) ? allSupportedLabel : L"All Supported Files",
-                      ALL_ASSOCIABLE_EXTENSIONS);
-
-    for (size_t ci = 0; ci < static_cast<size_t>(AssocExtCategory::Count); ++ci) {
-        const auto cat = static_cast<AssocExtCategory>(ci);
-        const wchar_t* label = (ci < categoryLabels.size() && categoryLabels[ci] && *categoryLabels[ci])
-            ? categoryLabels[ci]
-            : kDefaultCatLabels[ci];
-        appendFilterGroup(label, GetExtensionsByCategory(cat));
-    }
-
-    filter.append((allFilesLabel && *allFilesLabel) ? allFilesLabel : L"All Files");
-    filter.push_back(L'\0');
-    filter.append(L"*.*");
-    filter.push_back(L'\0');
-    filter.push_back(L'\0');
-
-    return filter;
 }
 
 }

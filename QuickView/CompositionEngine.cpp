@@ -1,11 +1,7 @@
 #include "pch.h"
 #include "CompositionEngine.h"
 #include "EditState.h"
-#include "GalleryOverlay.h"
-#include "QuickViewETW.h"
 
-static constexpr const char* CURRENT_MODULE = "CompositionEngine";
-#include "DebugMetrics.h"
 #include <dxgi1_6.h>
 #include "TileManager.h"
 #include "TileTypes.h"
@@ -563,7 +559,6 @@ HRESULT CompositionEngine::Initialize(HWND hwnd, ID3D11Device* d3dDevice, ID2D1D
     // Cache scRGB color context
     hr = m_pendingContext->CreateColorContext(D2D1_COLOR_SPACE_SCRGB, nullptr, 0, &m_scRgbContext);
     if (FAILED(hr)) {
-        QV_LOG("CompositionEngine_Error", TraceLoggingString("Failed to create scRGB color context", "Message"));
     }
 
     hr = m_d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &m_imageOverlayContext);
@@ -594,7 +589,7 @@ HRESULT CompositionEngine::Initialize(HWND hwnd, ID3D11Device* d3dDevice, ID2D1D
         if (FAILED(hr)) return hr;
         if (m_imageContainer) {
             m_imageContainer->SetOffsetX(m_width / 2.0f);
-            m_imageContainer->SetOffsetY(m_height / 2.0f);
+            m_imageContainer->SetOffsetY(ViewportCenterY());
         }
     }
     
@@ -621,19 +616,7 @@ bool CompositionEngine::RefreshDisplayColorState(bool forceHdrSimulation) {
     m_surfaceFormat = m_isAdvancedColor ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
 
     if (m_isAdvancedColor) {
-        QV_LOG("Composition_HDR",
-            TraceLoggingString("AdvancedColor FP16 scRGB Active", "Action"),
-            TraceLoggingInt32((int)m_surfaceFormat, "SurfaceFormat"),
-            TraceLoggingBool(m_allowAdvancedColor, "AllowAdvancedColor"),
-            TraceLoggingFloat32(m_displayColorInfo.GetState().maxLuminanceNits, "DisplayMaxNits"),
-            TraceLoggingFloat32(m_displayColorInfo.GetState().sdrWhiteLevelNits, "SdrWhiteNits"),
-            TraceLoggingBool(m_displayColorInfo.GetState().advancedColorActive, "AdvancedColorActive"));
     } else {
-        QV_LOG("Composition_HDR",
-            TraceLoggingString("SDR BGRA8 Mode", "Action"),
-            TraceLoggingInt32((int)m_surfaceFormat, "SurfaceFormat"),
-            TraceLoggingBool(m_allowAdvancedColor, "AllowAdvancedColor"),
-            TraceLoggingBool(m_displayColorInfo.GetState().advancedColorSupported, "AdvancedColorSupported"));
     }
 
     return changed || (m_isAdvancedColor != prevIsAdvancedColor) || (m_surfaceFormat != prevSurfaceFormat);
@@ -1257,7 +1240,7 @@ HRESULT CompositionEngine::Resize(UINT width, UINT height) {
     // [Center Topology] Anchor Container to Window Center
     if (m_imageContainer) {
         m_imageContainer->SetOffsetX(width / 2.0f);
-        m_imageContainer->SetOffsetY(height / 2.0f);
+        m_imageContainer->SetOffsetY(ViewportCenterY());
     }
     return hr;
 }
@@ -1277,14 +1260,19 @@ HRESULT CompositionEngine::ResizeSurfaces(UINT width, UINT height) {
     // [Center Topology] Anchor Container to Window Center
     if (m_imageContainer) {
         m_imageContainer->SetOffsetX(width / 2.0f);
-        m_imageContainer->SetOffsetY(height / 2.0f);
+        m_imageContainer->SetOffsetY(ViewportCenterY());
     }
     return hr;
 }
 
 // [Refactor] Virtual Canvas Matrix Chain (VisualState)
-HRESULT CompositionEngine::UpdateTransformMatrix(VisualState vs, float /*winW*/, float /*winH*/, float zoom, float panX, float panY) {
+HRESULT CompositionEngine::UpdateTransformMatrix(VisualState vs, float /*winW*/, float winH, float zoom, float panX, float panY) {
     if (!m_modelTransform || !m_scaleTransform || !m_translateTransform) return E_FAIL;
+
+    // The image is centred in the viewport the caller lays it out in, which can be
+    // shorter than the window when the info bar is docked at the bottom.
+    m_viewportH = (winH > 0.0f && winH < (float)m_height) ? winH : 0.0f;
+    if (m_imageContainer) m_imageContainer->SetOffsetY(ViewportCenterY());
     
     // 1. Build Model Matrix (Flip * Rotate)
     
@@ -1345,7 +1333,7 @@ HRESULT CompositionEngine::UpdateTransformMatrix(VisualState vs, float /*winW*/,
         float visualH = vs.IsRotated90 ? static_cast<float>(pLayer->width) : static_cast<float>(pLayer->height);
 
         float originX = (static_cast<float>(m_width) * 0.5f) + panX - (visualW * targetScaleX * 0.5f);
-        float originY = (static_cast<float>(m_height) * 0.5f) + panY - (visualH * targetScaleY * 0.5f);
+        float originY = ViewportCenterY() + panY - (visualH * targetScaleY * 0.5f);
 
         float snappedOriginX = std::round(originX);
         float snappedOriginY = std::round(originY);
@@ -1416,7 +1404,7 @@ D2D1_MATRIX_3X2_F CompositionEngine::GetScreenTransform() const {
     
     // 5. Container Window Centering
     // The ImageContainer is statically anchored at the center of the window
-    D2D1_MATRIX_3X2_F anchorM = D2D1::Matrix3x2F::Translation(m_width / 2.0f, m_height / 2.0f);
+    D2D1_MATRIX_3X2_F anchorM = D2D1::Matrix3x2F::Translation(m_width / 2.0f, ViewportCenterY());
     
     return offsetM * modelM * scaleM * panM * anchorM;
 }
@@ -1441,7 +1429,7 @@ HRESULT CompositionEngine::SetRootOpacity(float opacity) {
 // ============================================================================
 // Background Management
 // ============================================================================
-HRESULT CompositionEngine::UpdateBackground(float width, float height, const D2D1_COLOR_F& bgColor, bool showGrid) {
+HRESULT CompositionEngine::UpdateBackground(float width, float height, const D2D1_COLOR_F& bgColor) {
     if (!m_device) return E_FAIL;
     
     // Ensure visibility
@@ -1455,20 +1443,10 @@ HRESULT CompositionEngine::UpdateBackground(float width, float height, const D2D
     UINT h = (UINT)height;
     if (w == 0 || h == 0) return S_OK;
 
-    extern GalleryOverlay g_gallery;
-    float galleryH =
-        g_gallery.IsVisible() ? g_gallery.GetVisualHeight((float)h) : 0.0f;
-
-    extern SlideshowState g_slideshowState;
-    extern AppConfig g_config;
-    bool isSpotlight =
-        g_slideshowState.IsActive && g_config.SlideshowImmersiveMode == 1;
-
     bool needsRedraw =
         (bgColor.r != m_lastBgColor.r || bgColor.g != m_lastBgColor.g ||
          bgColor.b != m_lastBgColor.b || bgColor.a != m_lastBgColor.a) ||
-        (showGrid != m_lastBgGrid) || (w != m_lastBgW || h != m_lastBgH) ||
-        (galleryH != m_lastGalleryH) || (isSpotlight != m_lastSpotlight) ||
+        (w != m_lastBgW || h != m_lastBgH) ||
         (!m_backgroundLayer.surface);
 
     if (!needsRedraw) return S_OK;
@@ -1519,103 +1497,14 @@ HRESULT CompositionEngine::UpdateBackground(float width, float height, const D2D
     // Handle Transparency
     m_backgroundLayer.context->Clear(bgColor);
 
-    if (isSpotlight) {
-      // Spotlight Mode - Draw a premium theatrical radial gradient background
-      extern VisualState GetVisualState();
-      VisualState vs = GetVisualState();
-
-      float wImage = 0.0f;
-      float hImage = 0.0f;
-      if (vs.VisualSize.width > 0.0f && vs.VisualSize.height > 0.0f) {
-        float effWinH = (float)h - galleryH;
-        if (effWinH < 1.0f)
-          effWinH = 1.0f;
-        float baseFit = (std::min)((float)w / vs.VisualSize.width,
-                                   effWinH / vs.VisualSize.height);
-        baseFit *= 0.85f; // Constrain to 85% spotlight viewport size
-        wImage = vs.VisualSize.width * baseFit;
-        hImage = vs.VisualSize.height * baseFit;
-      }
-      if (wImage <= 0.0f || hImage <= 0.0f) {
-        wImage = (float)w * 0.85f;
-        hImage = ((float)h - galleryH) * 0.85f;
-      }
-
-      D2D1_POINT_2F center =
-          D2D1::Point2F((float)w / 2.0f, (galleryH + (float)h) / 2.0f);
-
-      // Dynamic adaptive radius: Ensure vignette surrounds the actual image
-      // with a larger halo
-      float radiusX = (std::max)(wImage * 1.80f, (float)w * 0.60f);
-      float radiusY = (std::max)(hImage * 1.80f, ((float)h - galleryH) * 0.60f);
-
-      ComPtr<ID2D1GradientStopCollection> stops;
-      D2D1_GRADIENT_STOP stopData[3];
-      // Center: Ambient theatrical reflection glow (pure black, lower opacity)
-      stopData[0].position = 0.0f;
-      stopData[0].color = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.75f);
-
-      // Mid-outer: Smooth transition to near black (pushed out to 70%)
-      stopData[1].position = 0.70f;
-      stopData[1].color = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.9f);
-
-      // Outer boundaries: Pure theatrical pitch black
-      stopData[2].position = 1.0f;
-      stopData[2].color = D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.00f);
-
-      if (SUCCEEDED(m_backgroundLayer.context->CreateGradientStopCollection(
-              stopData, 3, &stops))) {
-        ComPtr<ID2D1RadialGradientBrush> radialBrush;
-        if (SUCCEEDED(m_backgroundLayer.context->CreateRadialGradientBrush(
-                D2D1::RadialGradientBrushProperties(center, D2D1::Point2F(0, 0),
-                                                    radiusX, radiusY),
-                stops.Get(), &radialBrush))) {
-          m_backgroundLayer.context->FillRectangle(
-              D2D1::RectF(0, 0, (float)w, (float)h), radialBrush.Get());
-        }
-      }
-    }
-
-    // 3. Draw Grid
-    if (showGrid && !isSpotlight) {
-      float bgLuma =
-          (bgColor.r * 0.299f + bgColor.g * 0.587f + bgColor.b * 0.114f);
-      D2D1_COLOR_F overlayColor = (bgLuma < 0.5f)
-                                      ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.05f)
-                                      : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.08f);
-
-      ComPtr<ID2D1SolidColorBrush> brush;
-      m_backgroundLayer.context->CreateSolidColorBrush(overlayColor, &brush);
-
-      float startY = 0.0f;
-      if (g_gallery.IsVisible()) {
-        startY = g_gallery.GetVisualHeight((float)h);
-      }
-
-      const float gridSize = 16.0f;
-      float alignedStartY = std::floor(startY / gridSize) * gridSize;
-
-      for (float y = alignedStartY; y < (float)h; y += gridSize) {
-        for (float x = 0; x < (float)w; x += gridSize) {
-          if (((int)(x / gridSize) + (int)(y / gridSize)) % 2 != 0) {
-            m_backgroundLayer.context->FillRectangle(
-                D2D1::RectF(x, y, x + gridSize, y + gridSize), brush.Get());
-          }
-        }
-      }
-    }
-
     m_backgroundLayer.context->EndDraw();
     m_backgroundLayer.context->SetTarget(nullptr);
     m_backgroundLayer.surface->EndDraw();
     
     // Update state
     m_lastBgColor = bgColor;
-    m_lastBgGrid = showGrid;
     m_lastBgW = w;
     m_lastBgH = h;
-    m_lastGalleryH = galleryH;
-    m_lastSpotlight = isSpotlight;
 
     return S_OK;
 }

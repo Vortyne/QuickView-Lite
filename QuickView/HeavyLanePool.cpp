@@ -1,6 +1,4 @@
 #include "HeavyLanePool.h"
-#include "QuickViewETW.h"
-static constexpr const char* CURRENT_MODULE = "HeavyLanePool";
 #include "ImageEngine.h"
 #include "ImageLoaderSimd.h"
 #include "TileManager.h"
@@ -144,9 +142,6 @@ void HeavyLanePool::UpdateIOLimit(int newLimit) {
     }
     m_ioLimit.store(newLimit, std::memory_order_relaxed);
     
-    QV_LOG("Pool_IOLimit",
-        TraceLoggingInt32((int)m_ioLimit, "IOLimit"),
-        TraceLoggingBool(newLimit > 2, "IsSSD"));
 }
 
 void HeavyLanePool::SetTitanMode(bool enabled, int srcW, int srcH, const std::wstring& format, ImageID activeId) {
@@ -173,11 +168,6 @@ void HeavyLanePool::SetTitanMode(bool enabled, int srcW, int srcH, const std::ws
                 // Re-apply memory-aware concurrency (RAM may have changed)
                 ApplyBaselineConcurrency(it->second.mps, srcW, srcH, it->second.isProgressive);
                 
-                QV_LOG("Baseline_CacheHit",
-                    TraceLoggingFloat64(it->second.mps, "MPS"),
-                    TraceLoggingInt32(m_concurrencyLimit.load(), "Threads"),
-                    TraceLoggingInt32(srcW, "SrcWidth"),
-                    TraceLoggingInt32(srcH, "SrcHeight"));
                 
                 TryExpand();
                 return;
@@ -205,8 +195,6 @@ void HeavyLanePool::SetConcurrencyLimit(int limit) {
     TryExpand(); 
     m_poolCv.notify_all();
     
-    QV_LOG("Pool_ConcurrencyLimit",
-        TraceLoggingInt32(limit, "Limit"));
 }
 
 void HeavyLanePool::SetUseThreadLocalHandle(bool use) {
@@ -249,9 +237,6 @@ void HeavyLanePool::ResetBenchState() {
     m_lodCacheFailCount.store(0); // [B4] Reset fail counter on new image
 
     // IO type is set during Submit() via UpdateIOLimit
-    QV_LOG("Baseline_Reset",
-        TraceLoggingString("Phase5 Async GC", "Action"),
-        TraceLoggingInt32(2, "InitialThreads"));
 }
 
 // [Baseline Benchmark] Record performance from base layer decode
@@ -262,13 +247,6 @@ void HeavyLanePool::RecordBaselineSample(double outPixels, double decodeMs, int 
     double decodeMPS = (outPixels / 1000000.0) / (decodeMs / 1000.0);
     m_baselineMPS = decodeMPS;
     
-    QV_LOG("Baseline_Sample",
-        TraceLoggingFloat64(decodeMPS, "MPS"),
-        TraceLoggingFloat64(outPixels / 1000000.0, "Megapixels"),
-        TraceLoggingFloat64(decodeMs, "DecodeMs"),
-        TraceLoggingInt32(srcWidth, "SrcWidth"),
-        TraceLoggingInt32(srcHeight, "SrcHeight"),
-        TraceLoggingBool(isProgressiveJPEG, "IsProgressive"));
     
     ApplyBaselineConcurrency(decodeMPS, srcWidth, srcHeight, isProgressiveJPEG);
 }
@@ -354,12 +332,7 @@ void HeavyLanePool::ApplyBaselineConcurrency(double decodeMPS, int srcWidth, int
             memoryLimitThreads = (perThreadMemory > 0) ? (int)(usableRAM / perThreadMemory) : 2;
             memoryLimitThreads = std::max(memoryLimitThreads, 2); // Floor: at least 2
             
-            QV_LOG("Pool_MemoryBudget",
-                TraceLoggingFloat64((double)availableRAM / (1024.0 * 1024 * 1024), "AvailGB"),
-                TraceLoggingFloat64((double)perThreadMemory / (1024.0 * 1024 * 1024), "PerThreadGB"),
-                TraceLoggingInt32(srcWidth, "SrcWidth"),
-                TraceLoggingInt32(srcHeight, "SrcHeight"),
-                TraceLoggingInt32(memoryLimitThreads, "MaxThreads"));
+            ;
         }
     }
     
@@ -376,10 +349,6 @@ void HeavyLanePool::ApplyBaselineConcurrency(double decodeMPS, int srcWidth, int
     // Start at full capacity immediately — Regulator will throttle DOWN if needed.
     int initialLimit = bestThreads;
     
-    QV_LOG("Baseline_Result",
-        TraceLoggingFloat64(decodeMPS, "MPS"),
-        TraceLoggingInt32(bestThreads, "CapThreads"),
-        TraceLoggingInt32(initialLimit, "InitialLimit"));
     
     m_benchPhase = BenchPhase::DECIDED;
     SetConcurrencyLimit(initialLimit);
@@ -434,10 +403,6 @@ void HeavyLanePool::UpdateConcurrency(int decodeMs, std::chrono::steady_clock::t
                 m_regulator.avgLatency = 0;
                 m_regulator.sampleCount = 0;
                 
-                QV_LOG("Regulator_Adjust",
-                    TraceLoggingString("ThrottleDown", "Action"),
-                    TraceLoggingFloat64(oldLatency, "LatencyMs"),
-                    TraceLoggingInt32(newLimit, "NewLimit"));
             }
         }
     } else if (m_regulator.avgLatency < kLowLatencyThreshold) {
@@ -457,10 +422,6 @@ void HeavyLanePool::UpdateConcurrency(int decodeMs, std::chrono::steady_clock::t
                 m_regulator.avgLatency = 0;
                 m_regulator.sampleCount = 0;
                 
-                QV_LOG("Regulator_Adjust",
-                    TraceLoggingString("ThrottleUp", "Action"),
-                    TraceLoggingFloat64(oldLatency, "LatencyMs"),
-                    TraceLoggingInt32(newLimit, "NewLimit"));
             }
         }
     } else {
@@ -943,9 +904,6 @@ void HeavyLanePool::FinishLODCacheBuildAndResume(ImageID imageId, bool succeeded
             m_activeTileJobs.fetch_add(resumeCount);
             m_poolCv.notify_all();
 
-            QV_LOG("Pool_ResumeDeferred",
-                TraceLoggingUInt64(static_cast<uint64_t>(resumeCount), "Count"),
-                TraceLoggingUInt64(imageId, "ImageID"));
         }
     }
 }
@@ -991,9 +949,6 @@ void HeavyLanePool::WorkerLoop(int workerId, std::stop_token st) {
 
     Worker& self = m_workers[workerId];
     
-    QV_LOG("Worker_Lifecycle",
-        TraceLoggingString("Started", "Action"),
-        TraceLoggingInt32(workerId, "WorkerId"));
     
     while (!st.stop_requested()) {
         JobInfo job;
@@ -1480,7 +1435,6 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
 
                           hr = S_OK;
                           loaderName = L"Animator (MMF)";
-                          QV_LOG("Anim_Probe", TraceLoggingString("Hijacked to Animator", "Action"));
                           return true;
                       }
                   }
@@ -1496,7 +1450,6 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
                    bool warmupResolved = false;
 
                    if (expectsMasterCache && m_masterWarmupImageId.load(std::memory_order_acquire) == job.imageId) {
-                        QV_LOG("Worker_Route", TraceLoggingString("Phase4 WaitMasterWarmup", "Action"));
                         std::unique_lock<std::mutex> waitLock(m_lodCacheMutex);
                         while (!m_masterWarmupReady.load(std::memory_order_acquire)) {
                             if (cancelPred()) {
@@ -1544,13 +1497,11 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
                                 loaderName = L"MasterWarmup(MMF)";
                                 hr = S_OK;
                                 warmupResolved = true;
-                                QV_LOG("Worker_Route", TraceLoggingString("Phase4 ResolvedViaMasterWarmup", "Action"));
                             }
                         }
                    }
 
                    if (!warmupResolved) {
-                        QV_LOG("Worker_Route", TraceLoggingString("Phase3 TitanBaseLayer DecodeWorker", "Action"));
                        hr = LaunchDecodeWorker(self, job, targetW, targetH, rawFrame, meta, cancelPred, false, !job.allowFakeBase);
                        if (SUCCEEDED(hr)) {
                            loaderName = (rawFrame.width <= 1 && rawFrame.height <= 1 &&
@@ -1653,7 +1604,6 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
                        // crippling our N+1 Native Region Decoding. We simulate 100 MP/s to unlock full core usage!
                         if (loaderName.contains(L"Fake Base") ||
                             (rawFrame.width <= 1 && rawFrame.height <= 1)) {
-                            QV_LOG("Baseline_FakeBase", TraceLoggingString("FakeBaseSimulate100MPS", "Action"));
                            RecordBaselineSample(10000000.0, 100.0, srcWidth, srcHeight, isProgressiveJPEG);
                        } else {
                            RecordBaselineSample(outPixels, (double)benchMs, srcWidth, srcHeight, isProgressiveJPEG);
@@ -1665,7 +1615,6 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
                        if (m_titanFormat.load() == QuickView::TitanFormat::JXL) {
                             if (loaderName.contains(L"Prog DC")) {
                                m_isProgressiveJXL = true;
-                                QV_LOG("Pool_FormatDetect", TraceLoggingString("ProgressiveJXL NativeRegion", "Action"));
                            } else {
                                m_isProgressiveJXL = false;
                            }
@@ -1676,7 +1625,6 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
                     // [Fix] If Base Layer decode aborted (e.g. Gigapixel JXL too massive for CPU),
                     // MUST unlock concurrency so Native Region Decoding can blast through tiles!
                     // We simulate a fast decode (100MP/s) to unlock ~14 threads.
-                     QV_LOG("Baseline_FakeBase", TraceLoggingString("BaseFailedSimulate100MPS", "Action"));
                     RecordBaselineSample(10000000.0, 100.0, 10000, 10000, false);
                 }
          }
@@ -1685,13 +1633,6 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
                // [Diagnostic] Trace missing tile (4,0)
                if (job.tileCoord.col == 4 && job.tileCoord.row == 0 && job.tileCoord.lod == 3) {
                    float scale = 1.0f / (float)(1 << job.tileCoord.lod);
-                   QV_LOG("Tile_Diagnostic",
-                       TraceLoggingInt32(job.tileCoord.lod, "LOD"),
-                       TraceLoggingInt32(job.region.srcRect.x, "RegionX"),
-                       TraceLoggingInt32(job.region.srcRect.y, "RegionY"),
-                       TraceLoggingInt32(job.region.srcRect.w, "RegionW"),
-                       TraceLoggingInt32(job.region.srcRect.h, "RegionH"),
-                       TraceLoggingFloat32(scale, "Scale"));
                }
                
                {
@@ -1761,14 +1702,6 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
                         uint64_t prev = s_lastStrategyLogMs.load(std::memory_order_relaxed);
                         if (nowMs - prev > 500 &&
                             s_lastStrategyLogMs.compare_exchange_strong(prev, nowMs, std::memory_order_relaxed)) {
-                            QV_LOG("Tile_Strategy",
-                                TraceLoggingInt32(job.tileCoord.lod, "LOD"),
-                                TraceLoggingBool(wantsSingleDecode, "SingleDecode"),
-                                TraceLoggingBool(hasNativeRegionDecoder, "NativeROI"),
-                                TraceLoggingBool(isSingleDecodeMandatory, "Mandatory"),
-                                TraceLoggingBool(webpSingleDecode, "WebpOnce"),
-                                TraceLoggingBool(jpegProgressiveSingleDecode, "JpgProgOnce"),
-                                TraceLoggingBool(m_isProgressiveJXL, "ProgressiveJXL"));
                         }
                     }
 
@@ -1935,7 +1868,7 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
                           );
                           loaderName = SUCCEEDED(hr) ? L"WebP ROI (MMF)" : L"WebP Failed -> Fallback";
                       } else if (titanFmt == QuickView::TitanFormat::JXL) {
-                          // [Native ROI] JXL Memory Decode (using underlying file mapped within loader for now)
+                          // [Native ROI] JXL Memory Decode
                           hr = m_loader->LoadJxlRegionToFrame(
                               job.path.c_str(), rect, scale, &rawFrame, &m_tileMemory, nullptr, cancelPred, targetTileSize, targetTileSize,
                               job.mmf->data(), job.mmf->size()
@@ -1975,15 +1908,6 @@ tile_decode_done: ; // [P14] Jump target for fast path (skip legacy TJ decode)
           }
           self.isCopyOnly = isCopyOnly;
 
-          QV_LOG("Worker_Result",
-              TraceLoggingInt32(workerId, "WorkerId"),
-              TraceLoggingBool(SUCCEEDED(hr), "Success"),
-              TraceLoggingString(job.type == JobType::Tile ? "Tile" : "Std", "JobType"),
-              TraceLoggingInt32((int)decodeMs, "DecodeMs"),
-              TraceLoggingInt64((int64_t)waitMs, "WaitMs"),
-              TraceLoggingInt32(activeWorkers, "Concurrency"),
-              TraceLoggingString(isCopyOnly ? "COPY" : "DECODE", "Mode"),
-              TraceLoggingUInt32((uint32_t)hr, "HR"));
           
 
         
@@ -2065,11 +1989,6 @@ tile_decode_done: ; // [P14] Jump target for fast path (skip legacy TJ decode)
                 auto safeFrame = rawFrame.PromoteToStandalone();
                 evt.rawFrame = safeFrame;
 
-                QV_LOG("Worker_StdJobDone",
-                    TraceLoggingInt32(safeFrame ? safeFrame->width : 0, "Width"),
-                    TraceLoggingInt32(safeFrame ? safeFrame->height : 0, "Height"),
-                    TraceLoggingInt32(safeFrame ? safeFrame->stride : 0, "Stride"),
-                    TraceLoggingUInt64((uint64_t)bufferSize, "BufferSize"));
             }
 
             evt.metadata = std::move(meta);
@@ -2111,11 +2030,7 @@ tile_decode_done: ; // [P14] Jump target for fast path (skip legacy TJ decode)
                     auto key = QuickView::TileKey::From(job.tileCoord.col, job.tileCoord.row, job.tileCoord.lod);
                     tm->OnTileCancelled(key); // Reset to Empty -> Retry next frame
                     
-                    QV_LOG("Tile_Failed",
-                        TraceLoggingInt32(job.tileCoord.col, "Col"),
-                        TraceLoggingInt32(job.tileCoord.row, "Row"),
-                        TraceLoggingInt32(job.tileCoord.lod, "LOD"),
-                        TraceLoggingUInt32((uint32_t)hr, "HR"));
+                    ;
                 }
             } else {
                 // [HEIC Fix] Explicitly notify Engine of Standard Load Failures
@@ -2281,7 +2196,6 @@ void HeavyLanePool::WaitForTileJobs() {
     int active = m_activeTileJobs.load();
     if (active == 0) return;
 
-    QV_LOG("Pool_Lifecycle", TraceLoggingString("WaitForTileJobs Start", "Action"));
     
     // Spin-wait with timeout (to prevent total freeze if bug)
     auto start = std::chrono::steady_clock::now();
@@ -2290,7 +2204,6 @@ void HeavyLanePool::WaitForTileJobs() {
         
         auto now = std::chrono::steady_clock::now();
         if (std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count() > 5000) {
-            QV_LOG("Pool_Lifecycle", TraceLoggingString("WaitForTileJobs TIMEOUT", "Action"));
             break;
         }
     }
@@ -2410,16 +2323,12 @@ void HeavyLanePool::EnsureMasterWarmup(const std::wstring& path, ImageID imageId
         int imgStride = imgW * 4; // BGRA packed
 
         if (imgW <= 0 || imgH <= 0) {
-            QV_LOG("MMF_Warmup", TraceLoggingString("Aborted UnknownDimensions", "Action"));
             return;
         }
 
         // [Direct-to-MMF] Step 2: Pre-create empty MMF file
         HRESULT hr = BuildMasterBackingStoreEmpty(imgW, imgH, imgStride, imageId);
         if (FAILED(hr)) {
-            QV_LOG("MMF_Warmup",
-                TraceLoggingString("BuildEmpty Failed", "Action"),
-                TraceLoggingUInt32((uint32_t)hr, "HR"));
             // Fallback to old heap-based path
             goto fallback_heap;
         }
@@ -2464,10 +2373,6 @@ void HeavyLanePool::EnsureMasterWarmup(const std::wstring& path, ImageID imageId
                 std::lock_guard lock(m_lodCacheMutex);
                 m_masterLOD0Cache = {};
 
-                QV_LOG("MMF_Warmup",
-                    TraceLoggingString("DirectToMMF Ready", "Action"),
-                    TraceLoggingInt32(decW, "Width"),
-                    TraceLoggingInt32(decH, "Height"));
 
                 m_masterWarmupReady.store(true, std::memory_order_release);
                 m_lodCacheCond.notify_all();
@@ -2478,7 +2383,6 @@ void HeavyLanePool::EnsureMasterWarmup(const std::wstring& path, ImageID imageId
     fallback_heap:
         // Fallback: old heap-based FullDecodeFromMemory + BuildMasterBackingStore (memcpy)
         {
-            QV_LOG("MMF_Warmup", TraceLoggingString("DirectToMMF Failed HeapFallback", "Action"));
             ResetMasterBackingStore(); // Clean up any partial empty MMF
 
             QuickView::RawImageFrame fullFrame;
@@ -2520,15 +2424,10 @@ void HeavyLanePool::EnsureMasterWarmup(const std::wstring& path, ImageID imageId
             if (st.stop_requested()) return;
             if (m_generationID.load(std::memory_order_acquire) != warmupGen) return;
             if (FAILED(hr) || !fullFrame.IsValid()) {
-                QV_LOG("MMF_Warmup",
-                    TraceLoggingString("HeapFallback Failed", "Action"),
-                    TraceLoggingUInt32((uint32_t)hr, "HR"));
                 return;
             }
             if (fullFrame.format != QuickView::PixelFormat::BGRA8888 &&
                 fullFrame.format != QuickView::PixelFormat::BGRX8888) {
-                QV_LOG("MMF_Warmup",
-                    TraceLoggingString("HeapFallback Non4BppSkipped", "Action"));
                 return;
             }
 
@@ -2538,17 +2437,10 @@ void HeavyLanePool::EnsureMasterWarmup(const std::wstring& path, ImageID imageId
                 std::lock_guard lock(m_lodCacheMutex);
                 m_masterLOD0Cache = {};
 
-                QV_LOG("MMF_Warmup",
-                    TraceLoggingString("HeapFallback Ready", "Action"),
-                    TraceLoggingInt32(fullFrame.width, "Width"),
-                    TraceLoggingInt32(fullFrame.height, "Height"));
 
                 m_masterWarmupReady.store(true, std::memory_order_release);
                 m_lodCacheCond.notify_all();
             } else {
-                QV_LOG("MMF_Warmup",
-                    TraceLoggingString("MMF Build Failed", "Action"),
-                    TraceLoggingUInt32((uint32_t)hr, "HR"));
             }
         }
     });
@@ -2561,7 +2453,6 @@ void HeavyLanePool::EnsureMasterWarmup(const std::wstring& path, ImageID imageId
 void HeavyLanePool::GCThreadFunc(std::stop_token st) {
     // [Phase 5] Set low priority so GC never starves decode threads
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    QV_LOG("GC_Lifecycle", TraceLoggingString("Started BelowNormal", "Action"));
     
     std::vector<TrashBag> localBatch; // Double-buffer: swap under lock, destroy outside lock
     
@@ -2600,13 +2491,9 @@ void HeavyLanePool::GCThreadFunc(std::stop_token st) {
             int ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
             
             
-            QV_LOG("GC_Collect",
-                TraceLoggingInt32(count, "BagCount"),
-                TraceLoggingInt32(ms, "DurationMs"));
         }
     }
     
-    QV_LOG("GC_Lifecycle", TraceLoggingString("Exiting", "Action"));
 }
 
 void HeavyLanePool::EnqueueTrash(TrashBag&& bag) {
@@ -2645,7 +2532,6 @@ void HeavyLanePool::EnqueueTrash(TrashBag&& bag) {
             }
         }
         if (!localBatch.empty()) {
-            QV_LOG("GC_Lifecycle", TraceLoggingString("PureMemory SyncRecovery", "Action"));
             for (auto& bag : localBatch) {
                 if (bag.backing.isPooled) {
                     RelinquishToPool(std::move(bag.backing));
@@ -2679,9 +2565,7 @@ void HeavyLanePool::RelinquishToPool(MasterBackingStore store) {
     std::lock_guard lock(m_mmfPoolMutex);
     if (m_reservePool.size() < kMasterPoolCapacity) {
         m_reservePool.push_back(std::move(store));
-        QV_LOG("MMFPool_Route", TraceLoggingString("ReturnedToReserve", "Action"));
     } else {
-        QV_LOG("MMFPool_Route", TraceLoggingString("ReserveFullDestroying", "Action"));
     }
 }
 
@@ -2729,7 +2613,7 @@ static HRESULT CreateBackingStoreMapping(size_t allocationSize, const wchar_t* p
                 QueryPerformanceCounter(&qpc);
                 guid.Data3 = static_cast<unsigned short>(qpc.QuadPart);
             }
-            _snwprintf_s(tempPath, _countof(tempPath), _TRUNCATE, L"%sQuickView_%s_%lu_%08lX%04X%04X.bgra",
+            _snwprintf_s(tempPath, _countof(tempPath), _TRUNCATE, L"%sQuickViewLite_%s_%lu_%08lX%04X%04X.bgra",
                 tempDir, prefix, GetCurrentProcessId(), guid.Data1, guid.Data2, guid.Data3);
 
             const DWORD flags = FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_DELETE_ON_CLOSE;
@@ -2738,8 +2622,6 @@ static HRESULT CreateBackingStoreMapping(size_t allocationSize, const wchar_t* p
             if (hFile != INVALID_HANDLE_VALUE) {
                 DWORD dwTemp = 0;
                 if (!DeviceIoControl(hFile, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &dwTemp, nullptr)) {
-                    QV_LOG("MMFPool_Route", TraceLoggingString("FSCTL_SET_SPARSE Failed", "Action"),
-                        TraceLoggingUInt32(GetLastError(), "Win32Error"));
                 }
 
                 LARGE_INTEGER liSize{};
@@ -2755,9 +2637,6 @@ static HRESULT CreateBackingStoreMapping(size_t allocationSize, const wchar_t* p
                 CloseHandle(hFile);
             }
         } else {
-            QV_LOG("MMFPool_Route", TraceLoggingString("TempVolumeInsufficient", "Action"),
-                TraceLoggingUInt64(allocationSize / (1024 * 1024), "RequiredMB"),
-                TraceLoggingUInt64(available.QuadPart / (1024 * 1024), "AvailableMB"));
         }
     }
 
@@ -2769,8 +2648,6 @@ static HRESULT CreateBackingStoreMapping(size_t allocationSize, const wchar_t* p
     if (hMapAnon) {
         outFile = INVALID_HANDLE_VALUE;
         outMap = hMapAnon;
-        QV_LOG("MMFPool_Route", TraceLoggingString("AnonymousSectionFallback", "Action"),
-            TraceLoggingUInt64(allocationSize / (1024 * 1024), "SizeMB"));
         return S_OK;
     }
 
@@ -2809,8 +2686,6 @@ HRESULT HeavyLanePool::BuildMasterBackingStore(const uint8_t* pixels, int width,
             std::lock_guard lock(m_masterBackingMutex);
             m_masterBacking = std::move(store);
         }
-        QV_LOG("MasterBacking_Route", TraceLoggingString("Heap", "Action"),
-            TraceLoggingUInt64(totalBytes / (1024 * 1024), "SizeMB"));
         return S_OK;
     }
 
@@ -2907,8 +2782,6 @@ HRESULT HeavyLanePool::BuildMasterBackingStoreEmpty(int width, int height, int s
             std::lock_guard lock(m_masterBackingMutex);
             m_masterBacking = std::move(store);
         }
-        QV_LOG("MasterBacking_Route", TraceLoggingString("Heap", "Action"),
-            TraceLoggingUInt64(requiredBytes / (1024 * 1024), "SizeMB"));
         return S_OK;
     }
 
@@ -2958,9 +2831,6 @@ HRESULT HeavyLanePool::BuildMasterBackingStoreEmpty(int width, int height, int s
                     m_masterBacking = std::move(candidate);
                 }
 
-                QV_LOG("MMFPool_Reuse",
-                    TraceLoggingString("BlackboardSuccess", "Action"),
-                    TraceLoggingUInt64(requiredBytes / (1024 * 1024), "SizeMB"));
                 return S_OK;
             }
             // Map failed: destroy candidate (do not re-pool a broken store).
@@ -2998,11 +2868,6 @@ HRESULT HeavyLanePool::BuildMasterBackingStoreEmpty(int width, int height, int s
         m_masterBacking = std::move(store);
     }
 
-    QV_LOG("MMFPool_Create",
-        TraceLoggingBool(usePool, "IsPooled"),
-        TraceLoggingUInt64(allocationSize / (1024 * 1024), "CapacityMB"),
-        TraceLoggingInt32(width, "Width"),
-        TraceLoggingInt32(height, "Height"));
     return S_OK;
 }
 
@@ -3075,11 +2940,6 @@ bool HeavyLanePool::ShouldUseSingleDecode(int lod) const {
         if (lod != expected || lastLoggedLOD.compare_exchange_strong(expected, lod)) {
             lastLogTime.store(nowMs, std::memory_order_relaxed);
             lastLoggedLOD.store(lod, std::memory_order_relaxed);
-            QV_LOG("P14_MemoryCheck",
-                TraceLoggingInt32(lod, "LOD"),
-                TraceLoggingBool(fits, "Fits"),
-                TraceLoggingUInt64(peakBytes / (1024*1024), "PeakMB"),
-                TraceLoggingUInt64((size_t)(available / (1024*1024)), "AvailMB"));
         }
     }
     
@@ -3107,11 +2967,6 @@ bool HeavyLanePool::ShouldUseSingleDecodeForWebP(int lod) const {
     uint64_t prev = s_lastLogMs.load(std::memory_order_relaxed);
     if (nowMs - prev > 1000 &&
         s_lastLogMs.compare_exchange_strong(prev, nowMs, std::memory_order_relaxed)) {
-        QV_LOG("WebP_SingleDecodeGuard",
-            TraceLoggingInt32(lod, "LOD"),
-            TraceLoggingFloat64(requiredRamMB, "RequiredMB"),
-            TraceLoggingFloat64(availableRamMB, "AvailableMB"),
-            TraceLoggingBool(canSingleDecode, "CanSingleDecode"));
     }
 
     return canSingleDecode;
@@ -3153,7 +3008,7 @@ HRESULT HeavyLanePool::LaunchDecodeWorker(
     const uint64_t seq = s_workerSeq.fetch_add(1, std::memory_order_relaxed) + 1;
 
     wchar_t mapName[128];
-    swprintf_s(mapName, L"Local\\QuickView_DW_%lu_%llu",
+    swprintf_s(mapName, L"Local\\QuickViewLite_DW_%lu_%llu",
                GetCurrentProcessId(),
                static_cast<unsigned long long>(seq));
 
@@ -3232,7 +3087,6 @@ HRESULT HeavyLanePool::LaunchDecodeWorker(
         WaitForSingleObject(worker.activeWorkerProcess, 500);
         CloseHandle(worker.activeWorkerProcess);
         worker.activeWorkerProcess = nullptr;
-        QV_LOG("DecodeWorker_Lifecycle", TraceLoggingString("KilledLingeringOld", "Action"));
     }
 
     STARTUPINFOW si{};
@@ -3257,7 +3111,6 @@ HRESULT HeavyLanePool::LaunchDecodeWorker(
 
     // [Phase 4.1] Double check cancel immediately AFTER creating process
     if (checkCancel && checkCancel()) {
-        QV_LOG("DecodeWorker_Lifecycle", TraceLoggingString("InstantKilledNewDueToCancel", "Action"));
         TerminateProcess(pi.hProcess, static_cast<UINT>(E_ABORT));
         // We let the wait loop handle cleanup
     }
@@ -3271,10 +3124,6 @@ HRESULT HeavyLanePool::LaunchDecodeWorker(
     worker.activeWorkerProcess = pi.hProcess;
 
     {
-        QV_LOG("DecodeWorker_Launch",
-            TraceLoggingUInt32(pi.dwProcessId, "PID"),
-            TraceLoggingInt32(targetW, "TargetW"),
-            TraceLoggingInt32(targetH, "TargetH"));
     }
 
     // Poll loop: 15ms intervals, check for cancellation
@@ -3286,7 +3135,6 @@ HRESULT HeavyLanePool::LaunchDecodeWorker(
 
         if (waitRes == WAIT_TIMEOUT) {
             if (checkCancel && checkCancel()) {
-                QV_LOG("DecodeWorker_Lifecycle", TraceLoggingString("KilledByCancel", "Action"));
                 TerminateProcess(pi.hProcess, static_cast<UINT>(E_ABORT));
                 WaitForSingleObject(pi.hProcess, 1000);
                 waitHr = E_ABORT;
@@ -3442,12 +3290,6 @@ HRESULT HeavyLanePool::LaunchDecodeWorker(
     }
 
     {
-        QV_LOG("DecodeWorker_Result",
-            TraceLoggingString("ZeroCopy OK", "Action"),
-            TraceLoggingInt32(outFrame.width, "Width"),
-            TraceLoggingInt32(outFrame.height, "Height"),
-            TraceLoggingInt32(outFrame.stride, "Stride"),
-            TraceLoggingInt32((int)header->exifOrientation, "ExifOrientation"));
     }
 
     return S_OK;
@@ -3503,12 +3345,6 @@ HRESULT HeavyLanePool::FullDecodeAndCacheLOD(Worker& worker, const JobInfo& job,
         m_lodCache = {};
     }
     
-    QV_LOG("P14_FullDecode",
-        TraceLoggingString("Start", "Action"),
-        TraceLoggingInt32(lod, "LOD"),
-        TraceLoggingFloat32(scale, "Scale"),
-        TraceLoggingInt32(m_titanSrcW, "SrcW"),
-        TraceLoggingInt32(m_titanSrcH, "SrcH"));
     
     auto t0 = std::chrono::high_resolution_clock::now();
     
@@ -3575,21 +3411,9 @@ HRESULT HeavyLanePool::FullDecodeAndCacheLOD(Worker& worker, const JobInfo& job,
                             ImageLoaderSimd::ResizeBilinear(
                                 cascadeSource.pixels.get(), cascadeSource.width, cascadeSource.height,
                                 cascadeSource.stride, dstBuf, targetW, targetH, (int)dstStride);
-                            QV_LOG("P15_MasterRoute",
-                                TraceLoggingString("CascadedDownscale", "Action"),
-                                TraceLoggingInt32(cascadeSource.width, "SrcW"),
-                                TraceLoggingInt32(cascadeSource.height, "SrcH"),
-                                TraceLoggingInt32(targetW, "DstW"),
-                                TraceLoggingInt32(targetH, "DstH"),
-                                TraceLoggingInt32(lod, "LOD"));
                         } else {
                             ImageLoaderSimd::ResizeBilinear(masterPixelsView, masterW, masterH,
                                                       masterStride, dstBuf, targetW, targetH, (int)dstStride);
-                            QV_LOG("P15_MasterRoute",
-                                TraceLoggingString("InstantDownscale", "Action"),
-                                TraceLoggingInt32(targetW, "Width"),
-                                TraceLoggingInt32(targetH, "Height"),
-                                TraceLoggingInt32(lod, "LOD"));
                         }
                     } else {
                         // High-bit-depth / HDR master downscale preserving exact PixelFormat
@@ -3647,7 +3471,6 @@ HRESULT HeavyLanePool::FullDecodeAndCacheLOD(Worker& worker, const JobInfo& job,
                     }
                     QuickView::ApplyColorMetadata(fullFrame, masterColorMeta);
                     hr = S_OK;
-                    QV_LOG("P15_MasterRoute", TraceLoggingString("ZeroCopy LOD0 RAM", "Action"));
                 } else {
                     // MMF-backed cache: keep stable ownership by copying out for this one request.
                     size_t dstSize = dstStride * targetH;
@@ -3668,7 +3491,6 @@ HRESULT HeavyLanePool::FullDecodeAndCacheLOD(Worker& worker, const JobInfo& job,
                         fullFrame.memoryDeleter = QuickView::MemoryDeleter::FromAlignedFree();
                         QuickView::ApplyColorMetadata(fullFrame, masterColorMeta);
                         hr = S_OK;
-                        QV_LOG("P15_MasterRoute", TraceLoggingString("MMF CopyOut LOD0", "Action"));
                     }
                 }
             }
@@ -3683,7 +3505,6 @@ HRESULT HeavyLanePool::FullDecodeAndCacheLOD(Worker& worker, const JobInfo& job,
 
             if (expectsMasterCache && m_masterWarmupImageId.load(std::memory_order_acquire) == job.imageId) {
                 // Warmup is building the Master Cache — wait for it
-                QV_LOG("Worker_Route", TraceLoggingString("Phase4 WaitMasterWarmup DirectToMMF", "Action"));
                 
                 std::unique_lock<std::mutex> waitLock(m_lodCacheMutex);
                 while (!m_masterWarmupReady.load(std::memory_order_acquire)) {
@@ -3695,7 +3516,6 @@ HRESULT HeavyLanePool::FullDecodeAndCacheLOD(Worker& worker, const JobInfo& job,
                     
                     // Check if image changed while waiting
                     if (m_masterWarmupImageId.load(std::memory_order_acquire) != job.imageId) {
-                        QV_LOG("Worker_Route", TraceLoggingString("Phase4 WarmupImageChanged Aborting", "Action"));
                         guard.countFailure = false;
                         return E_ABORT;
                     }
@@ -3733,16 +3553,10 @@ HRESULT HeavyLanePool::FullDecodeAndCacheLOD(Worker& worker, const JobInfo& job,
                         QuickView::ApplyColorMetadata(fullFrame, warmupColorMeta);
                         hr = S_OK;
                         
-                        QV_LOG("P15_MasterRoute",
-                            TraceLoggingString("SoftwareDownscale", "Action"),
-                            TraceLoggingInt32(targetW, "Width"),
-                            TraceLoggingInt32(targetH, "Height"),
-                            TraceLoggingInt32(lod, "LOD"));
                     } else {
                         hr = E_OUTOFMEMORY;
                     }
                 } else {
-                    QV_LOG("Worker_Route", TraceLoggingString("Phase4 NoMasterCache FallbackSubprocess", "Action"));
                     hr = E_FAIL; // Will fall through to subprocess below
                 }
                 if (SUCCEEDED(hr)) warmupResolved = true;
@@ -3768,7 +3582,6 @@ HRESULT HeavyLanePool::FullDecodeAndCacheLOD(Worker& worker, const JobInfo& job,
                 if (!expectsMasterCache) {
                     reqW = targetW;
                     reqH = targetH;
-                    QV_LOG("Worker_Route", TraceLoggingString("Phase4 SkipMasterCache DirectLOD DecodeWorker", "Action"));
                 }
 
                 CImageLoader::ImageMetadata lodMeta;
@@ -3806,7 +3619,6 @@ HRESULT HeavyLanePool::FullDecodeAndCacheLOD(Worker& worker, const JobInfo& job,
                 hr = m_loader->LoadToFrame(job.path.c_str(), &fullFrame, nullptr, targetW, targetH, &loader, checkCancel, nullptr, true, false, job.targetHdrHeadroomStops, QuickView::ColorPrimaries::SRGB, nullptr, false);
                 if (SUCCEEDED(hr)) {
                     loader = L"WIC(LOD-Fallback)";
-                    QV_LOG("Worker_Route", TraceLoggingString("Phase4 InlineWIC FallbackSuccess", "Action"));
                 }
             }
             
@@ -3843,7 +3655,6 @@ HRESULT HeavyLanePool::FullDecodeAndCacheLOD(Worker& worker, const JobInfo& job,
                     if (shouldBuildBacking) {
                         if (SUCCEEDED(BuildMasterBackingStore(frameSharedPtr.get(), fullFrame.width, fullFrame.height, fullFrame.stride, job.imageId, &decodedColorMeta))) {
                             backedByMmf = true;
-                            QV_LOG("Worker_Route", TraceLoggingString("Phase4 MasterCache PersistedToMMF", "Action"));
                         }
                     }
                     
@@ -3903,11 +3714,6 @@ HRESULT HeavyLanePool::FullDecodeAndCacheLOD(Worker& worker, const JobInfo& job,
                             fullFrame.stride = static_cast<int>(dstStride);
                             fullFrame.memoryDeleter = QuickView::MemoryDeleter::FromAlignedFree();
 
-                            QV_LOG("P15_MasterRoute",
-                                TraceLoggingString("SoftwareDownscale", "Action"),
-                                TraceLoggingInt32(targetW, "Width"),
-                                TraceLoggingInt32(targetH, "Height"),
-                                TraceLoggingInt32(lod, "LOD"));
                         }
                     } else {
                         fullFrame.pixels = frameSharedPtr.get();
@@ -3922,7 +3728,6 @@ HRESULT HeavyLanePool::FullDecodeAndCacheLOD(Worker& worker, const JobInfo& job,
                             }
                         }
                         
-                        QV_LOG("P15_MasterRoute", TraceLoggingString("ZeroCopy LOD0", "Action"));
                     }
                     QuickView::ApplyColorMetadata(fullFrame, decodedColorMeta);
                 } else {
@@ -3941,10 +3746,6 @@ HRESULT HeavyLanePool::FullDecodeAndCacheLOD(Worker& worker, const JobInfo& job,
                     }
                     QuickView::ApplyColorMetadata(fullFrame, decodedColorMeta);
                     
-                    QV_LOG("DecodeWorker_Result",
-                        TraceLoggingString("DirectLOD Applied", "Action"),
-                        TraceLoggingInt32(fullFrame.width, "Width"),
-                        TraceLoggingInt32(fullFrame.height, "Height"));
                 }
             }
             } // end !isJpeg non-warmup fallback
@@ -3957,9 +3758,6 @@ HRESULT HeavyLanePool::FullDecodeAndCacheLOD(Worker& worker, const JobInfo& job,
     }
     
     if (FAILED(hr) || !fullFrame.IsValid()) {
-        QV_LOG("P14_FullDecode",
-            TraceLoggingString("FAILED", "Action"),
-            TraceLoggingUInt32((uint32_t)hr, "HR"));
         return FAILED(hr) ? hr : E_FAIL; // [Fix] Never leak spurious S_OK when fullFrame is invalid!
     }
 
@@ -3969,24 +3767,12 @@ HRESULT HeavyLanePool::FullDecodeAndCacheLOD(Worker& worker, const JobInfo& job,
     const int expectedW = (m_titanSrcW + (1 << lod) - 1) / (1 << lod);
     const int expectedH = (m_titanSrcH + (1 << lod) - 1) / (1 << lod);
     if (fullFrame.width + 1 < expectedW || fullFrame.height + 1 < expectedH) {
-        QV_LOG("P14_FullDecode",
-            TraceLoggingString("INVALID Size", "Action"),
-            TraceLoggingInt32(fullFrame.width, "ActualW"),
-            TraceLoggingInt32(fullFrame.height, "ActualH"),
-            TraceLoggingInt32(expectedW, "ExpectedW"),
-            TraceLoggingInt32(expectedH, "ExpectedH"));
         return E_FAIL;
     }
     
     auto t1 = std::chrono::high_resolution_clock::now();
     int decodeMs = (int)std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
     
-    QV_LOG("P14_FullDecode",
-        TraceLoggingString("DONE", "Action"),
-        TraceLoggingInt32(decodeMs, "DurationMs"),
-        TraceLoggingInt32(fullFrame.width, "Width"),
-        TraceLoggingInt32(fullFrame.height, "Height"),
-        TraceLoggingUInt64(fullFrame.GetBufferSize() / (1024*1024), "CachedMB"));
     
     // Cache the full decoded buffer
     auto sharedColorMeta = std::make_shared<const QuickView::PixelColorMetadata>(

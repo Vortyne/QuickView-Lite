@@ -12,7 +12,6 @@
 
 #include "ImageLoader.h"
 #include "ColorMath.h"
-#include "QuickViewETW.h"
 #include "AsyncJob.h"
 static constexpr const char *CURRENT_MODULE = "ImageLoader";
 #include "AnimationDecoder.h"
@@ -21,13 +20,13 @@ static constexpr const char *CURRENT_MODULE = "ImageLoader";
 #include "TileMemoryManager.h" // [Titan]
 
 // [Deep Cancel] Use low-level libjpeg API for scanline cancellation
-extern struct AppConfig g_config;
 #include <setjmp.h>           // For error handling
 #include <stdio.h>            // jpeglib needs stdio
 
 #define HAVE_BOOLEAN          // Prevent conflict with Windows boolean
-#include "PreviewExtractor.h" // [Titan]
-#include "StbLoader.h"
+#include "PreviewExtractor.h"
+#include "MiniTiff.h"
+#include "IcoDecoder.h"
 #include "WuffsLoader.h"
 #include <avif/avif.h> // AVIF
 #include <jpeglib.h>
@@ -43,19 +42,11 @@ using namespace QuickView;
 #include "FileNavigator.h"
 #include "ImageLoaderSimd.h"
 #include "MappedFile.h" // [Opt]
-#include "TinyExrLoader.h"
 #include <shobjidl.h> // [Add] for IShellItemImageFactory
 #include <thread>
-#include "MiniTiff.h"
-#include "IcoDecoder.h"
-#include "PdfDecoder.h"
-#include "OffscreenWebView2.h"
-#include "WebViewThumbService.h"
 #include "ImageTypes.h"
-#include "MetafileCodec.h"
 #include <zlib.h>
 
-extern FileNavigator& g_navigator;
 
 // Forward declaration
 static bool ReadFileToVector(LPCWSTR filePath, std::vector<uint8_t> &buffer);
@@ -255,8 +246,6 @@ static void FindHeifGainMapManual(const uint8_t *data, size_t size,
     return;
 
   {
-    QV_LOG("Scanner_AuxlCandidates", TraceLoggingInt32(auxlCount, "AuxlCount"),
-           TraceLoggingUInt32(infeItemID, "InfeItemID"));
   }
 
   // iloc resolver: returns offset+length for a given itemID
@@ -365,9 +354,6 @@ static void FindHeifGainMapManual(const uint8_t *data, size_t size,
     *outLength = bestLen;
     if (outBestID)
       *outBestID = bestID;
-    QV_LOG("Scanner_Solved", TraceLoggingUInt32(bestID, "ItemID"),
-           TraceLoggingUInt64(bestOff, "Offset"),
-           TraceLoggingUInt64(bestLen, "Length"));
   }
 }
 
@@ -466,8 +452,6 @@ static void ProbeHdrMetadataNative(const uint8_t *data, size_t size,
     if (pMetadata && pMetadata->colorInfo.primaries == QuickView::ColorPrimaries::Unknown) {
       pMetadata->colorInfo.primaries = pHdr->primaries;
     }
-    QV_LOG("Metadata_HDR",
-           TraceLoggingString("GainMap URN Detected", "Action"));
   }
 }
 
@@ -641,7 +625,6 @@ void *CImageLoader::GetJxlRunner() {
     if (threads == 0)
       threads = 4;
     s_jxlRunner = JxlThreadParallelRunnerCreate(NULL, threads);
-    QV_LOG("JXL_ThreadRunner", TraceLoggingString("Created", "Action"));
   }
   return s_jxlRunner;
 }
@@ -651,7 +634,6 @@ void CImageLoader::ReleaseJxlRunner() {
   if (s_jxlRunner) {
     JxlThreadParallelRunnerDestroy(s_jxlRunner);
     s_jxlRunner = nullptr;
-    QV_LOG("JXL_ThreadRunner", TraceLoggingString("Destroyed", "Action"));
   }
 }
 
@@ -664,54 +646,10 @@ namespace Codec {
 // File I/O Helpers
 // ------------------------------------------------------------------------
 
-// Helper to resolve multi-page/multi-size virtual paths ("host.tif|2|Page 3" -> hostPath + pageIndex).
-static bool ResolveMultiPageVirtualPath(LPCWSTR filePath, std::wstring& outHostPath, uint32_t& outPageIndex) {
-  if (!filePath) return false;
-  std::wstring pathStr(filePath);
-  if (pathStr.find(L"|") == std::wstring::npos) return false;
-  std::wstring host;
-  size_t idx = 0;
-  if (!FileNavigator::ParseVirtualPath(pathStr, host, idx)) return false;
-  if (QuickView::IsArchiveExtension(QuickView::ExtensionOf(host))) return false;
-  outHostPath = std::move(host);
-  outPageIndex = static_cast<uint32_t>(idx);
-  return true;
-}
-
-// Helper to get raw data from VFS or physical file
-static bool GetVfsFileData(LPCWSTR filePath, std::vector<uint8_t> &buffer) {
-  std::wstring pathStr(filePath);
-  if (pathStr.find(L"|") == std::wstring::npos)
-    return false;
-
-  std::wstring archivePath;
-  size_t entryIndex;
-  if (FileNavigator::ParseVirtualPath(pathStr, archivePath, entryIndex)) {
-    if (!QuickView::IsArchiveExtension(QuickView::ExtensionOf(archivePath))) {
-      return false;
-    }
-    QuickView::IArchive *archive = g_navigator.GetArchive();
-    std::shared_ptr<QuickView::IArchive> cachedArchive;
-    if (!archive || archivePath != g_navigator.m_archivePath) {
-      cachedArchive = QuickView::IArchive::OpenCached(archivePath);
-      archive = cachedArchive.get();
-    }
-    if (archive && archive->IsValid() &&
-        entryIndex < archive->GetEntryCount()) {
-      const auto &entry = archive->GetEntry(entryIndex);
-      buffer.resize(entry.uncompSize);
-      size_t written =
-          archive->ExtractEntry(entryIndex, buffer.data(), buffer.size());
-      if (written > 0) {
-        if (written < buffer.size())
-          buffer.resize(written);
-        return true;
-      }
-      return false;
-    }
-  }
-  return false;
-}
+// The Lite build has no virtual paths (archives, multi-page documents):
+// every path names a real file.
+static bool ResolveMultiPageVirtualPath(LPCWSTR, std::wstring&, uint32_t&) { return false; }
+static bool GetVfsFileData(LPCWSTR, std::vector<uint8_t>&) { return false; }
 
 // Peek first 4KB of file (for format detection)
 static size_t PeekHeader(LPCWSTR filePath, uint8_t *buffer, size_t bufferSize) {
@@ -767,37 +705,11 @@ namespace AVIF {
 static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
                     DecodeResult &result);
 }
-namespace TinyEXR {
-static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
-                    DecodeResult &result);
-}
-namespace Stb {
-static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
-                    DecodeResult &result);
-static HRESULT LoadHdr(const uint8_t *data, size_t size,
-                       const DecodeContext &ctx, DecodeResult &result);
-} // namespace Stb
-namespace PsdComposite {
-static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
-                    DecodeResult &result);
-} // namespace PsdComposite
 
 } // namespace Codec
 } // namespace QuickView
 
 using namespace QuickView::Codec;
-
-// [v5.0] Forward// Forward declarations
-struct IStream;
-struct IWICBitmap;
-namespace QuickView {
-namespace Codec {
-namespace PsdComposite {
-static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
-                    DecodeResult &result);
-} // namespace PsdComposite
-} // namespace Codec
-} // namespace QuickView
 
 // Helper to detect format from buffer
 static std::wstring DetectFormatFromContent(const uint8_t *magic, size_t size) {
@@ -830,6 +742,7 @@ static std::wstring DetectFormatFromContent(const uint8_t *magic, size_t size) {
   static const uint8_t sig_tif2[] = {0x4D, 0x4D, 0x00, 0x2A};
   static const uint8_t sig_jxr[] = {0x49, 0x49, 0xBC, 0x01};
   static const uint8_t sig_pdf[] = {'%', 'P', 'D', 'F', '-'};
+  static const uint8_t sig_ebml[] = {0x1A, 0x45, 0xDF, 0xA3};
 
   static const MagicSignature signatures[] = {
       {L"JPEG", 0, sig_jpeg, sizeof(sig_jpeg)},
@@ -850,7 +763,8 @@ static std::wstring DetectFormatFromContent(const uint8_t *magic, size_t size) {
       {L"TIFF", 0, sig_tif1, sizeof(sig_tif1)},
       {L"TIFF", 0, sig_tif2, sizeof(sig_tif2)},
       {L"JXR", 0, sig_jxr, sizeof(sig_jxr)},
-      {L"PDF", 0, sig_pdf, sizeof(sig_pdf)}};
+      {L"PDF", 0, sig_pdf, sizeof(sig_pdf)},
+      {L"WEBM", 0, sig_ebml, sizeof(sig_ebml)}};
 
   for (const auto &sig : signatures) {
     if (size >= sig.offset + sig.sig_len) {
@@ -913,6 +827,7 @@ static std::wstring DetectFormatFromContent(const uint8_t *magic, size_t size) {
         (magic[8] == 'm' && magic[9] == 's' && magic[10] == 'f' &&
          magic[11] == '1'))
       return L"HEIC";
+    return L"MP4"; // any other ISO media brand (isom, mp41/42, avc1, ...)
   }
 
   if (size >= 6 && magic[0] == 'G' && magic[1] == 'I' && magic[2] == 'F' &&
@@ -921,14 +836,6 @@ static std::wstring DetectFormatFromContent(const uint8_t *magic, size_t size) {
     return L"GIF";
   if (size >= 2 && magic[0] == 'P' && magic[1] >= '1' && magic[1] <= '7')
     return L"PNM";
-
-  {
-    const auto mf = QuickView::Metafile::Detect(magic, size);
-    if (mf == QuickView::Metafile::Kind::Emf)
-      return L"EMF";
-    if (mf == QuickView::Metafile::Kind::Wmf)
-      return L"WMF";
-  }
 
   if (size >= 18) {
     bool validColorMap = (magic[1] == 0 || magic[1] == 1);
@@ -957,16 +864,14 @@ bool IsUnifiedBufferCodec(const std::wstring &fmt) {
          fmt == L"BMP" || fmt == L"JXL" || fmt == L"AVIF" || fmt == L"QOI" ||
          fmt == L"TGA" || fmt == L"PNM" || fmt == L"WBMP" || fmt == L"PSD" ||
          fmt == L"HDR" || fmt == L"PIC" || fmt == L"PCX" || fmt == L"EXR" ||
-         fmt == L"TIFF" || fmt == L"ICO" || fmt == L"CUR";
+         fmt == L"TIFF" || fmt == L"ICO" || fmt == L"CUR" || fmt == L"WEBM" ||
+         fmt == L"MP4";
 }
 
 bool ShouldProbeAnimatedBufferCodec(const std::wstring &fmt) {
   return fmt == L"WebP" || fmt == L"WEBP" || fmt == L"GIF" ||
-         fmt == L"PNG" || fmt == L"APNG" || fmt == L"AVIF" || fmt == L"JXL";
-}
-
-bool IsMetafileFormat(const std::wstring &fmt) {
-  return fmt == L"EMF" || fmt == L"WMF" || fmt == L"EMZ" || fmt == L"WMZ";
+         fmt == L"PNG" || fmt == L"APNG" || fmt == L"AVIF" || fmt == L"JXL" ||
+         fmt == L"WEBM" || fmt == L"MP4";
 }
 
 bool InflateGzip(const uint8_t *src, size_t srcLen, std::vector<uint8_t> &dst,
@@ -1011,116 +916,10 @@ bool InflateGzip(const uint8_t *src, size_t srcLen, std::vector<uint8_t> &dst,
   return true;
 }
 
-HRESULT DecodeMetafileBuffer(const uint8_t *data, size_t size,
-                             const std::wstring &fmtHint,
-                             const QuickView::Codec::DecodeContext &ctx,
-                             QuickView::Codec::DecodeResult &result) {
-  if (!data || size == 0)
-    return E_INVALIDARG;
-
-  const uint8_t *bytes = data;
-  size_t nbytes = size;
-  std::vector<uint8_t> inflated;
-  if (size >= 2 && data[0] == 0x1F && data[1] == 0x8B) {
-    if (!InflateGzip(data, size, inflated) || inflated.empty())
-      return E_FAIL;
-    bytes = inflated.data();
-    nbytes = inflated.size();
-  }
-
-  auto kind = QuickView::Metafile::Detect(bytes, nbytes);
-  if (kind == QuickView::Metafile::Kind::None) {
-    if (fmtHint == L"WMF" || fmtHint == L"WMZ")
-      kind = QuickView::Metafile::Kind::Wmf;
-    else if (fmtHint == L"EMF" || fmtHint == L"EMZ")
-      kind = QuickView::Metafile::Kind::Emf;
-    else
-      return E_NOTIMPL;
-  }
-
-  HENHMETAFILE hemf = QuickView::Metafile::OpenHemf(bytes, nbytes);
-  if (!hemf)
-    return E_FAIL;
-
-  int dpiX = 96, dpiY = 96;
-  if (HDC screen = GetDC(nullptr)) {
-    dpiX = GetDeviceCaps(screen, LOGPIXELSX);
-    dpiY = GetDeviceCaps(screen, LOGPIXELSY);
-    ReleaseDC(nullptr, screen);
-  }
-
-  int logicalW = 0, logicalH = 0;
-  auto headerSize = QuickView::Metafile::MeasureHeader(bytes, nbytes, dpiX, dpiY);
-  if (headerSize.valid) {
-    logicalW = headerSize.width;
-    logicalH = headerSize.height;
-  } else if (!QuickView::Metafile::MeasureViaGdi(hemf, dpiX, dpiY, logicalW,
-                                                logicalH)) {
-    DeleteEnhMetaFile(hemf);
-    return E_FAIL;
-  }
-
-  int outW = 0, outH = 0;
-  QuickView::Metafile::ChooseRasterSize(logicalW, logicalH, ctx.targetWidth,
-                                        ctx.targetHeight, outW, outH);
-  const int stride = outW * 4;
-  const size_t bufSize = static_cast<size_t>(stride) * outH;
-  uint8_t *pixels = ctx.allocator
-                        ? ctx.allocator(bufSize)
-                        : static_cast<uint8_t *>(_aligned_malloc(bufSize, 64));
-  if (!pixels) {
-    DeleteEnhMetaFile(hemf);
-    return E_OUTOFMEMORY;
-  }
-
-  bool hasAlpha = false;
-  if (!QuickView::Metafile::Rasterize(hemf, outW, outH, pixels, stride, &hasAlpha)) {
-    if (!ctx.allocator)
-      _aligned_free(pixels);
-    DeleteEnhMetaFile(hemf);
-    return E_FAIL;
-  }
-  DeleteEnhMetaFile(hemf);
-
-  result.pixels = pixels;
-  result.width = outW;
-  result.height = outH;
-  result.stride = stride;
-  result.format = PixelFormat::BGRA8888;
-  result.success = true;
-  result.metadata.Width = static_cast<UINT>(outW);
-  result.metadata.Height = static_cast<UINT>(outH);
-  result.metadata.Format = QuickView::Metafile::KindName(kind);
-  result.metadata.LoaderName = L"GDI+ Metafile";
-  result.metadata.hasAlpha = hasAlpha;
-  result.metadata.DpiX = dpiX;
-  result.metadata.DpiY = dpiY;
-  result.metadata.colorInfo.dataSpace = QuickView::PixelDataSpace::EncodedSdr;
-  result.metadata.colorInfo.transfer = QuickView::TransferFunction::SRGB;
-  result.metadata.colorInfo.primaries = QuickView::ColorPrimaries::SRGB;
-  result.metadata.colorInfo.nominalBitDepth = 8;
-  return S_OK;
-}
-
-bool PrefersSdrTarget(const QuickView::Codec::DecodeContext &ctx) {
-  // Thumbnails / preview paths always require 8-bit SDR BGRA8888 output
-  // even when user forced AdvancedColorMode == 1 (HDR On) for the main canvas.
-  if (ctx.forcePreview && !ctx.preserveFloat) {
-    return true;
-  }
-  // AdvancedColorMode mapping: 0=Off, 1=On, 2=Auto
-  // Mode 1 (On):  User explicitly forced HDR → never collapse to SDR
-  if (g_config.AdvancedColorMode == 1) {
-    return false;
-  }
-  // Mode 0 (Off): User explicitly disabled HDR → always prefer SDR
-  if (g_config.AdvancedColorMode == 0) {
-    return true;
-  }
-  // Mode 2 (Auto): Decide by actual display headroom.
-  // Negative headroom (-1) means unknown/not-yet-resolved → conservative SDR
-  // assumption. Near-zero headroom (≤ 0.01 stops) means confirmed SDR display.
-  return ctx.targetHdrHeadroomStops <= 0.01f;
+// The Lite build renders SDR only: float (HDR) results are always collapsed
+// to 8-bit BGRA on the CPU (SIMD) before they reach the GPU.
+bool PrefersSdrTarget(const QuickView::Codec::DecodeContext &) {
+  return true;
 }
 
 HRESULT CollapseFloatResultToSdr(const QuickView::Codec::DecodeContext &ctx,
@@ -1135,18 +934,6 @@ HRESULT CollapseFloatResultToSdr(const QuickView::Codec::DecodeContext &ctx,
     return S_FALSE;
   }
 
-  // [v6.2.5.3] Fully unleash GPU compute: the main rendering pipeline (both FastLane/HeavyLane will set
-  // preserveFloat=true) and never executes any CPU-side ToneMap that causes highlight clipping or compromised quality.
-  // Downscaling is avoided! FP16/FP32 are preserved and sent intact to RenderEngine, utilizing its built-in high-precision
-  // GPU Spline ToneMapping to produce beautiful smooth gradations on ordinary 8-bit SDR canvases.
-  if (ctx.preserveFloat) {
-    return S_FALSE;
-  }
-
-  if (!PrefersSdrTarget(ctx)) {
-    return S_FALSE;
-  }
-
   const int dstStride = CalculateSIMDAlignedStride(result.width, 4);
   const size_t dstSize =
       static_cast<size_t>(dstStride) * static_cast<size_t>(result.height);
@@ -1157,8 +944,7 @@ HRESULT CollapseFloatResultToSdr(const QuickView::Codec::DecodeContext &ctx,
   // [v6.1.4.27] SDR targets now use the 100-nit baseline (1.0 / 1.25 = 0.8)
   // to match the high-fidelity GPU path and professional standards.
   const float kSdrExposure = 0.8f;
-  const bool useClip = (g_config.HdrToneMappingMode == 1) ||
-                       (!result.metadata.hdrMetadata.isHdr);
+  const bool useClip = !result.metadata.hdrMetadata.isHdr;
 
   if (isFp16) {
     if (useClip) { // 1 = Colorimetric (Clip) or Non-HDR SDR
@@ -1220,6 +1006,10 @@ bool TryProbeAnimatedBuffer(std::shared_ptr<QuickView::MappedFile> fileMap,
     animator = QuickView::CreateAvifAnimator();
   } else if (fmt == L"JXL") {
     animator = QuickView::CreateJxlAnimator();
+  } else if (fmt == L"WEBM") {
+    animator = QuickView::CreateWebmAnimator();
+  } else if (fmt == L"MP4") {
+    animator = QuickView::CreateMp4Animator();
   } else {
     animator = QuickView::CreateWuffsAnimator();
   }
@@ -1235,8 +1025,6 @@ bool TryProbeAnimatedBuffer(std::shared_ptr<QuickView::MappedFile> fileMap,
           std::move(animator), allocator, result.pixels, result.width,
           result.height, result.stride, result.format, result.frameMeta,
           result.animator)) {
-    QV_LOG("Anim_Loader",
-           TraceLoggingString("GetNextFrame Null", "Action"));
     return false;
   }
 
@@ -1249,9 +1037,9 @@ bool TryProbeAnimatedBuffer(std::shared_ptr<QuickView::MappedFile> fileMap,
           ? L"WebPAnimator"
           : (fmt == L"AVIF" ? L"AvifAnimator"
                             : (fmt == L"JXL" ? L"JxlAnimator"
-                                             : L"WuffsAnimator"));
-  QV_LOG("Anim_Loader",
-         TraceLoggingString("Hijack Success", "Action"));
+                               : (fmt == L"WEBM" ? L"libvpx/dav1d"
+                                  : (fmt == L"MP4" ? L"Media Foundation"
+                                                   : L"WuffsAnimator"))));
   return true;
 }
 
@@ -1427,10 +1215,6 @@ HRESULT LoadBufferUnified(const uint8_t *mappedData, size_t mappedSize,
       result.metadata.LoaderName = L"Wuffs TGA (Unified)";
       return S_OK;
     }
-    hr = Stb::Load(mappedData, mappedSize, ctx, result);
-    if (SUCCEEDED(hr)) {
-      return S_OK;
-    }
   } else if (fmt == L"PNM") {
     HRESULT hr = Wuffs::LoadNetPBM(mappedData, mappedSize, ctx, result);
     if (SUCCEEDED(hr)) {
@@ -1443,67 +1227,12 @@ HRESULT LoadBufferUnified(const uint8_t *mappedData, size_t mappedSize,
       result.metadata.LoaderName = L"Wuffs WBMP (Unified)";
       return S_OK;
     }
-  } else if (fmt == L"EXR") {
-    HRESULT hr = TinyEXR::Load(mappedData, mappedSize, ctx, result);
-    if (SUCCEEDED(hr)) {
-      HRESULT collapseHr = CollapseFloatResultToSdr(ctx, result);
-      if (FAILED(collapseHr))
-        return collapseHr;
-      return S_OK;
-    }
-  } else if (fmt == L"PSD") {
-    // Prefer native PsdComposite::Load (handles 8-bit & 16-bit RGB/Gray PSD/PSB cleanly)
-    HRESULT hr = PsdComposite::Load(mappedData, mappedSize, ctx, result);
-    if (hr == E_ABORT || hr == E_OUTOFMEMORY)
-      return hr;
-    if (SUCCEEDED(hr))
-      return S_OK;
-
-    // Fallback to Stb::Load if native composite fails
-    hr = Stb::Load(mappedData, mappedSize, ctx, result);
-    if (SUCCEEDED(hr)) {
-      return S_OK;
-    }
-
-    PreviewExtractor::ExtractedData exData;
-    if (PreviewExtractor::ExtractFromPSD(mappedData, mappedSize, exData) &&
-        exData.IsValid()) {
-      HRESULT previewHr = JPEG::Load(exData.pData, exData.size, ctx, result);
-      if (SUCCEEDED(previewHr)) {
-        result.metadata.Format = L"PSD";
-        result.metadata.LoaderName = L"PSD Preview (Embedded JPEG)";
-        if (result.metadata.FormatDetails.empty()) {
-          result.metadata.FormatDetails = L"PSD Preview";
-        } else {
-          result.metadata.FormatDetails += L" / PSD Preview";
-        }
-        return S_OK;
-      }
-    }
-  } else if (fmt == L"HDR") {
-    HRESULT hr = Stb::LoadHdr(mappedData, mappedSize, ctx, result);
-    if (SUCCEEDED(hr)) {
-      HRESULT collapseHr = CollapseFloatResultToSdr(ctx, result);
-      if (FAILED(collapseHr))
-        return collapseHr;
-      return S_OK;
-    }
-  } else if (fmt == L"PIC" || fmt == L"PCX") {
-    HRESULT hr = Stb::Load(mappedData, mappedSize, ctx, result);
-    if (SUCCEEDED(hr)) {
-      return S_OK;
-    }
   } else if (fmt == L"TIFF") {
     HRESULT hr = QuickView::MiniTiff::Load(mappedData, mappedSize, ctx, result, ctx.pageIndex);
     if (hr == E_OUTOFMEMORY || hr == E_ABORT || SUCCEEDED(hr)) {
       return hr;
     }
     return hr;
-  } else if (IsMetafileFormat(fmt)) {
-    HRESULT hr = DecodeMetafileBuffer(mappedData, mappedSize, fmt, ctx, result);
-    if (SUCCEEDED(hr)) {
-      return S_OK;
-    }
   }
 
   return E_NOTIMPL;
@@ -1590,8 +1319,6 @@ HRESULT CImageLoader::LoadToFrameFromMemory(const uint8_t *data, size_t size,
 
   // 2. TurboJPEG Fast Path (skip for Ultra HDR / gain-map JPEGs so unified JPEG::Load handles XMP + MPF)
   if (fmt == L"JPEG" && !HasJpegGainMapMarkers(data, size)) {
-    QV_LOG("LoadToFrame_Memory", TraceLoggingString("JPEG_Start", "Action"),
-           TraceLoggingUInt64(size, "Size"));
     if (pLoaderName)
       *pLoaderName = L"TurboJPEG (MMF)";
 
@@ -1609,8 +1336,6 @@ HRESULT CImageLoader::LoadToFrameFromMemory(const uint8_t *data, size_t size,
 
     tjhandle handle = t_ctx.h;
     if (!handle) {
-      QV_LOG("LoadToFrame_Memory",
-             TraceLoggingString("JPEG_NoHandle", "Action"));
       return E_FAIL;
     }
 
@@ -1626,9 +1351,6 @@ HRESULT CImageLoader::LoadToFrameFromMemory(const uint8_t *data, size_t size,
 
     // [Fix] Use TurboJPEG v3 API correctly (Header -> Get)
     if (tj3DecompressHeader(handle, data, size) != 0) {
-      QV_LOG("LoadToFrame_Memory",
-             TraceLoggingString("JPEG_HeaderFail", "Action"),
-             TraceLoggingString(tj3GetErrorStr(handle), "Error"));
       return E_FAIL;
     }
 
@@ -1640,8 +1362,6 @@ HRESULT CImageLoader::LoadToFrameFromMemory(const uint8_t *data, size_t size,
     // preserved.
     int colorspace = tj3Get(handle, TJPARAM_COLORSPACE);
     if (colorspace == TJCS_CMYK || colorspace == TJCS_YCCK) {
-      QV_LOG("LoadToFrame_Memory",
-             TraceLoggingString("JPEG_CMYK_Fallback", "Action"));
       return E_NOTIMPL;
     }
 
@@ -1756,14 +1476,8 @@ HRESULT CImageLoader::LoadToFrameFromMemory(const uint8_t *data, size_t size,
     // This effectively "Warms Up" the OS Cache for random access later.
     if (tj3Decompress8(handle, data, size, outFrame->pixels, outFrame->stride,
                        TJPF_BGRA) != 0) {
-      QV_LOG("LoadToFrame_Memory",
-             TraceLoggingString("JPEG_DecompressFail", "Action"),
-             TraceLoggingString(tj3GetErrorStr(handle), "Error"));
       return E_FAIL;
     }
-    QV_LOG("LoadToFrame_Memory", TraceLoggingString("JPEG_End", "Action"),
-           TraceLoggingInt32(finalW, "Width"),
-           TraceLoggingInt32(finalH, "Height"));
 
     // [CMS] Extract ICC Profile from TurboJPEG
     uint8_t *iccBuf = nullptr;
@@ -1850,16 +1564,10 @@ HRESULT CImageLoader::LoadToFrameFromMemory(const uint8_t *data, size_t size,
       return hrUnified;
 
     if (FAILED(hrUnified) && hrUnified != E_NOTIMPL) {
-      QV_LOG("LoadToFrame_Memory", TraceLoggingString("Unified_Fail", "Action"),
-             TraceLoggingHResult(hrUnified, "HR"),
-             TraceLoggingWideString(fmt.c_str(), "Format"));
     }
 
     if (SUCCEEDED(hrUnified) && result.pixels) {
       MoveDecodeResultToFrame(result, outFrame, arena);
-      QV_LOG("LoadToFrame_Memory",
-             TraceLoggingString("Unified_Success", "Action"),
-             TraceLoggingWideString(fmt.c_str(), "Format"));
 
       if (pMetadata && result.width > 0) {
         pMetadata->Width = (result.metadata.Width > 0) ? result.metadata.Width : static_cast<UINT>(result.width);
@@ -1898,9 +1606,6 @@ static std::wstring DetectFormatFromHeaderBytes(LPCWSTR filePath,
   if (!filePath)
     return L"Unknown";
 
-  // === STEP 1: Extension-based RAW / Vector / Metafile Detection ===
-  if (QuickView::IsRawPath(filePath))
-    return L"RAW";
 
   const std::wstring_view ext = QuickView::ExtensionOf(filePath);
   if (QuickView::ExtEqualsIgnoreCase(ext, L".svg") ||
@@ -1949,9 +1654,6 @@ static std::wstring DetectFormatFromContent(LPCWSTR filePath) {
   if (!filePath)
     return L"Unknown";
 
-  // === STEP 1: Extension-based RAW Detection (Highest Priority) ===
-  if (QuickView::IsRawPath(filePath))
-    return L"RAW";
 
   const std::wstring_view ext = QuickView::ExtensionOf(filePath);
   if (QuickView::ExtEqualsIgnoreCase(ext, L".svg") ||
@@ -2364,7 +2066,6 @@ HRESULT CImageLoader::LoadFromFile(LPCWSTR filePath,
 
 // High-Performance Library Includes
 
-#include <libraw/libraw.h> // libraw
 #include <webp/decode.h>   // libwebp
 #include <wincodec.h>
 
@@ -3028,7 +2729,6 @@ static HRESULT SafeLoadJpegRegion(const uint8_t *data, size_t size,
   } __except (GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
                   ? EXCEPTION_EXECUTE_HANDLER
                   : EXCEPTION_CONTINUE_SEARCH) {
-    QV_LOG("Loader_SEH", TraceLoggingString("ReadFile Fault", "Action"));
     return HRESULT_FROM_WIN32(ERROR_READ_FAULT);
   }
 }
@@ -3066,7 +2766,6 @@ CImageLoader::LoadTileFromMemory(const uint8_t *sourceData, size_t sourceSize,
   } __except (GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
                   ? EXCEPTION_EXECUTE_HANDLER
                   : EXCEPTION_CONTINUE_SEARCH) {
-    QV_LOG("Loader_SEH", TraceLoggingString("TileDecode ReadFault", "Action"));
     return HRESULT_FROM_WIN32(ERROR_READ_FAULT);
   }
 }
@@ -3084,7 +2783,6 @@ HRESULT CImageLoader::FullDecodeFromMemory(const uint8_t *data, size_t size,
 
   std::wstring fmt = DetectFormatFromContent(data, size);
   if (!IsUnifiedBufferCodec(fmt)) {
-    QV_LOG("Loader_Decode", TraceLoggingString("UnsupportedFormat", "Action"));
     return E_NOTIMPL;
   }
 
@@ -3192,7 +2890,6 @@ HRESULT CImageLoader::FullDecodeToMMF(
         break;
 #ifdef JXL_DEC_UNSUPPORTED
       if (st == JXL_DEC_UNSUPPORTED) {
-        QV_LOG("MMF_Decode", TraceLoggingString("JXL Unsupported Feature", "Action"));
         hr = E_NOTIMPL;
         break;
       }
@@ -3214,9 +2911,6 @@ HRESULT CImageLoader::FullDecodeToMMF(
           break;
 
         if (needed > mmfBufSize) {
-          QV_LOG("MMF_Decode", TraceLoggingString("JXL OOM", "Action"),
-                 TraceLoggingUInt64(needed / (1024 * 1024), "NeededMB"),
-                 TraceLoggingUInt64(mmfBufSize / (1024 * 1024), "MmfMB"));
           JxlDecoderDestroy(dec);
           JxlThreadParallelRunnerDestroy(runner);
           return E_OUTOFMEMORY;
@@ -3233,11 +2927,6 @@ HRESULT CImageLoader::FullDecodeToMMF(
       } else if (st == JXL_DEC_FRAME_PROGRESSION) {
         size_t ratio = JxlDecoderGetIntendedDownsamplingRatio(dec);
 
-        QV_LOG("MMF_Decode",
-               TraceLoggingString("JXL FrameProgression", "Action"),
-               TraceLoggingUInt64(ratio, "Ratio"),
-               TraceLoggingUInt32(info.xsize, "Width"),
-               TraceLoggingUInt32(info.ysize, "Height"));
         // Continue decode loop for full quality
       } else if (st == JXL_DEC_FULL_IMAGE) {
         hr = S_OK;
@@ -3249,7 +2938,6 @@ HRESULT CImageLoader::FullDecodeToMMF(
     JxlThreadParallelRunnerDestroy(runner);
 
     if (FAILED(hr) || !bufferSet) {
-      QV_LOG("MMF_Decode", TraceLoggingString("JXL Failed", "Action"));
       return FAILED(hr) ? hr : E_FAIL;
     }
 
@@ -3267,9 +2955,6 @@ HRESULT CImageLoader::FullDecodeToMMF(
     *outH = (int)info.ysize;
     *outStride = (int)(info.xsize * 4);
 
-    QV_LOG("MMF_Decode", TraceLoggingString("JXL DirectToMMF OK", "Action"),
-           TraceLoggingUInt32(info.xsize, "Width"),
-           TraceLoggingUInt32(info.ysize, "Height"));
     return S_OK;
   }
 
@@ -3300,7 +2985,6 @@ HRESULT CImageLoader::FullDecodeToMMF(
     if (!WuffsLoader::DecodePNG(data, size, &w, &h, allocator, checkCancel,
                                 &pngInfo, true) ||
         !allocOK) {
-      QV_LOG("MMF_Decode", TraceLoggingString("PNG Failed", "Action"));
       return E_FAIL;
     }
 
@@ -3327,8 +3011,6 @@ HRESULT CImageLoader::FullDecodeToMMF(
     *outH = (int)h;
     *outStride = (int)((size_t)w * 4);
 
-    QV_LOG("MMF_Decode", TraceLoggingString("PNG DirectToMMF OK", "Action"),
-           TraceLoggingUInt32(w, "Width"), TraceLoggingUInt32(h, "Height"));
     return S_OK;
   }
 
@@ -3360,9 +3042,6 @@ HRESULT CImageLoader::FullDecodeToMMF(
       *outH = tiffResult.height;
       *outStride = tiffResult.stride;
 
-      QV_LOG("MMF_Decode", TraceLoggingString("TIFF DirectToMMF OK", "Action"),
-             TraceLoggingInt32(tiffResult.width, "Width"),
-             TraceLoggingInt32(tiffResult.height, "Height"));
       return S_OK;
     }
     if (hrTiff == E_ABORT || hrTiff == E_OUTOFMEMORY) {
@@ -3402,9 +3081,6 @@ HRESULT CImageLoader::FullDecodeToMMF(
     }
     committedStride = static_cast<int>(packedRowBytes);
   } else {
-    QV_LOG("MMF_Decode", TraceLoggingString("Fallback OOM", "Action"),
-           TraceLoggingUInt64(needed / (1024 * 1024), "NeededMB"),
-           TraceLoggingUInt64(mmfBufSize / (1024 * 1024), "MmfMB"));
     return E_OUTOFMEMORY;
   }
 
@@ -3416,9 +3092,6 @@ HRESULT CImageLoader::FullDecodeToMMF(
   *outH = heapFrame.height;
   *outStride = committedStride;
 
-  QV_LOG("MMF_Decode", TraceLoggingString("FallbackCopy OK", "Action"),
-         TraceLoggingInt32(heapFrame.width, "Width"),
-         TraceLoggingInt32(heapFrame.height, "Height"));
   return S_OK;
 }
 
@@ -3914,8 +3587,6 @@ HRESULT CImageLoader::LoadJxlRegionToFrame(
 
     JxlDecoderStatus st = JxlDecoderProcessInput(dec);
     if (st == JXL_DEC_ERROR) {
-      QV_LOG("JXL_ROI",
-             TraceLoggingString("DecoderError ProcessInput", "Action"));
       break;
     }
     if (st == JXL_DEC_SUCCESS) {
@@ -3925,15 +3596,12 @@ HRESULT CImageLoader::LoadJxlRegionToFrame(
 
     if (st == JXL_DEC_BASIC_INFO) {
       if (JXL_DEC_SUCCESS != JxlDecoderGetBasicInfo(dec, &info)) {
-        QV_LOG("JXL_ROI", TraceLoggingString("GetBasicInfo Failed", "Action"));
         break;
       }
 
       if (!BuildRegionScalePlan(srcRect, (int)info.xsize, (int)info.ysize,
                                 scale, explicitTargetW, explicitTargetH,
                                 &plan)) {
-        QV_LOG("JXL_ROI",
-               TraceLoggingString("BuildRegionScalePlan Failed", "Action"));
         hr = E_FAIL;
         break;
       }
@@ -3964,8 +3632,6 @@ HRESULT CImageLoader::LoadJxlRegionToFrame(
 
       if (JXL_DEC_SUCCESS !=
           JxlDecoderSetImageOutCallback(dec, &pixFmt, JxlCropCallback, &ctx)) {
-        QV_LOG("JXL_ROI",
-               TraceLoggingString("SetImageOutCallback Failed", "Action"));
         hr = E_FAIL;
         break;
       }
@@ -3975,16 +3641,11 @@ HRESULT CImageLoader::LoadJxlRegionToFrame(
       hr = S_OK;
       break;
     } else if (st == JXL_DEC_NEED_MORE_INPUT) {
-      QV_LOG("JXL_ROI",
-             TraceLoggingString("NeedMoreInput InputClosed", "Action"));
       break;
     }
   }
 
   if (FAILED(hr) || !tempBuf || !planReady) {
-    QV_LOG("JXL_ROI", TraceLoggingString("FailureExit", "Action"),
-           TraceLoggingUInt32((uint32_t)hr, "HR"),
-           TraceLoggingBool(planReady, "PlanReady"));
     if (tempBuf && !arena)
       _aligned_free(tempBuf);
     return hr == S_OK ? E_FAIL : hr;
@@ -4993,7 +4654,7 @@ HRESULT CImageLoader::RasterizeSvgToPixels(const uint8_t *xmlData, size_t xmlSiz
                                            float cropX, float cropY,
                                            float cropW, float cropH,
                                            float zoomScale,
-                                           bool allowWebViewFallback) {
+                                           bool /*allowWebViewFallback*/) {
   if (!pData || !xmlData || xmlSize == 0)
     return E_INVALIDARG;
 
@@ -5021,29 +4682,10 @@ HRESULT CImageLoader::RasterizeSvgToPixels(const uint8_t *xmlData, size_t xmlSiz
   const UINT outW = (UINT)(std::max)(1, (int)std::lround(renderW * scale));
   const UINT outH = (UINT)(std::max)(1, (int)std::lround(renderH * scale));
 
-  bool webViewTried = false;
-  auto tryWebViewFallback = [&]() -> bool {
-    if (!allowWebViewFallback || webViewTried || hasCrop)
-      return false;
-    webViewTried = true;
-    std::vector<uint8_t> xmlVec(xmlData, xmlData + xmlSize);
-    int webTarget = (targetSize > 0) ? targetSize : (int)(std::max)(outW, outH);
-    return SUCCEEDED(WebViewThumbService::Instance().RasterizeSvgToThumb(
-               xmlVec, safeW, safeH, webTarget, pData, false, 6000u)) &&
-           pData->isValid;
-  };
-
-  // 1. Check if SVG requires WebView2 rendering (complex CSS, foreignObject, mask, filter, animations)
   const std::string_view xmlSv(reinterpret_cast<const char *>(xmlData), xmlSize);
-  if (QuickView::OffscreenWebView2::NeedsFallback(xmlSv)) {
-    if (tryWebViewFallback()) {
-      return S_OK;
-    }
-    // Never fall back to Direct2D when <mask> or <filter> is present: D2D ignores them
-    // and draws completely garbled overlapping blobs (e.g. gemini.svg).
-    if (HasD2dBreakingSvgFeatures(xmlSv)) {
-      return E_FAIL;
-    }
+  // Direct2D ignores <mask>/<filter> and would draw garbled blobs.
+  if (HasD2dBreakingSvgFeatures(xmlSv)) {
+    return E_FAIL;
   }
 
   // 2. Direct2D WARP Hardware Rasterization
@@ -5271,10 +4913,6 @@ HRESULT CImageLoader::RasterizeSvgToPixels(const uint8_t *xmlData, size_t xmlSiz
     return stage2Changed && tryCreateFromXml(sanitized);
   };
   if (FAILED(hr)) {
-    // Direct2D SVG creation failed - fallback to WebView2 offscreen rasterizer (once max)
-    if (tryWebViewFallback()) {
-      return S_OK;
-    }
     if (!trySanitizedFallback()) {
       return hr;
     }
@@ -5300,10 +4938,6 @@ HRESULT CImageLoader::RasterizeSvgToPixels(const uint8_t *xmlData, size_t xmlSiz
   d2dContext5->DrawSvgDocument(svgDoc.Get());
   hr = d2dContext5->EndDraw();
   if (FAILED(hr)) {
-    // Direct2D SVG drawing failed - fallback to WebView2 offscreen rasterizer (once max)
-    if (tryWebViewFallback()) {
-      return S_OK;
-    }
     if (trySanitizedFallback()) {
       d2dContext5->SetTarget(targetBitmap.Get());
       d2dContext5->BeginDraw();
@@ -5797,83 +5431,6 @@ static HRESULT LoadThumbPNG_Streaming(LPCWSTR filePath, int targetSize,
 #if defined(__clang__)
 __attribute__((minsize))
 #endif
-HRESULT CImageLoader::ExtractRawThumbViaLibRaw(LPCWSTR filePath, int targetSize,
-                                               ThumbData *pData) {
-  if (!filePath || !filePath[0] || !pData)
-    return E_INVALIDARG;
-  std::unique_ptr<LibRaw> rawPtr(new (std::nothrow) LibRaw());
-  if (!rawPtr)
-    return E_OUTOFMEMORY;
-  if (rawPtr->open_file(filePath) != LIBRAW_SUCCESS)
-    return E_FAIL;
-  if (rawPtr->unpack_thumb() != LIBRAW_SUCCESS)
-    return E_FAIL;
-  libraw_processed_image_t *thumb = rawPtr->dcraw_make_mem_thumb();
-  if (!thumb)
-    return E_FAIL;
-
-  auto mapFlipToExif = [](int flip) -> int {
-    switch (flip) {
-    case 3:
-      return 3;
-    case 5:
-      return 8;
-    case 6:
-      return 6;
-    default:
-      return 1;
-    }
-  };
-  const int exifOrient = mapFlipToExif(rawPtr->imgdata.sizes.flip);
-  const int rawW = static_cast<int>(rawPtr->imgdata.sizes.raw_width);
-  const int rawH = static_cast<int>(rawPtr->imgdata.sizes.raw_height);
-
-  HRESULT hr = E_FAIL;
-  if (thumb->type == LIBRAW_IMAGE_JPEG && thumb->data_size > 0) {
-    hr = LoadThumbJPEGFromMemory(reinterpret_cast<const uint8_t *>(thumb->data),
-                                 thumb->data_size, targetSize, pData);
-    if (SUCCEEDED(hr) && pData->isValid) {
-      if (exifOrient > 1 &&
-          ReadJpegExifOrientation(reinterpret_cast<const uint8_t *>(thumb->data),
-                                  thumb->data_size) <= 1) {
-        ApplyOrientationToThumbData(pData, exifOrient);
-      }
-      DownscaleThumbDataIfNeeded(pData, targetSize);
-      if (rawW > 0 && rawH > 0) {
-        const bool rot90 = (exifOrient >= 5 && exifOrient <= 8);
-        pData->origWidth = rot90 ? rawH : rawW;
-        pData->origHeight = rot90 ? rawW : rawH;
-      }
-      pData->loaderName = L"LibRaw Thumb";
-      pData->isPremultiplied = false;
-    }
-  } else if (thumb->type == LIBRAW_IMAGE_BITMAP && thumb->bits == 8 &&
-             thumb->colors == 3 && thumb->width > 0 && thumb->height > 0) {
-    const int w = thumb->width;
-    const int h = thumb->height;
-    const int stride = w * 4;
-    pData->width = w;
-    pData->height = h;
-    pData->stride = stride;
-    pData->pixels.resize(static_cast<size_t>(stride) * h);
-    ImageLoaderSimd::ConvertRGBToBGRA(
-        reinterpret_cast<const uint8_t *>(thumb->data), pData->pixels.data(), w,
-        h, stride);
-    pData->isValid = true;
-    pData->isPremultiplied = true;
-    if (exifOrient > 1) {
-      ApplyOrientationToThumbData(pData, exifOrient);
-    }
-    DownscaleThumbDataIfNeeded(pData, targetSize);
-    const bool rot90 = (exifOrient >= 5 && exifOrient <= 8);
-    pData->origWidth = rawW > 0 ? (rot90 ? rawH : rawW) : pData->width;
-    pData->origHeight = rawH > 0 ? (rot90 ? rawW : rawH) : pData->height;
-    pData->loaderName = L"LibRaw ThumbBmp";
-    hr = S_OK;
-  }
-  rawPtr->dcraw_clear_mem(thumb);
-  return hr;
-}
 
 HRESULT CImageLoader::LoadThumbnailFromMappedBuffer(
     const uint8_t *mappedData,
@@ -5916,17 +5473,6 @@ HRESULT CImageLoader::LoadThumbnailFromMappedBuffer(
     return true;
   };
 
-  if (format == L"RAW" &&
-      tryEmbeddedPreview(L"RAW Preview", PreviewExtractor::ExtractFromRAW)) {
-    return S_OK;
-  }
-  if (format == L"RAW" && filePathOrNull &&
-      SUCCEEDED(ExtractRawThumbViaLibRaw(filePathOrNull, targetSize, pData)) &&
-      pData->isValid) {
-    if (pData->fileSize == 0)
-      pData->fileSize = fallbackFileSize;
-    return S_OK;
-  }
   if (format == L"TIFF" &&
       tryEmbeddedPreview(L"TIFF Preview", PreviewExtractor::ExtractFromTIFF)) {
     return S_OK;
@@ -5956,10 +5502,6 @@ HRESULT CImageLoader::LoadThumbnailFromMappedBuffer(
     if (ExceedsThumbFullFrameBudget(headerInfo.width, headerInfo.height, 4u)) {
       return E_FAIL;
     }
-  }
-  if ((format == L"PSD" || pathLower.ends_with(L".psb")) &&
-      tryEmbeddedPreview(L"PSD Preview", PreviewExtractor::ExtractFromPSD)) {
-    return S_OK;
   }
 
   if ((format == L"AVIF" || format == L"HEIC" ||
@@ -6057,90 +5599,6 @@ HRESULT CImageLoader::LoadThumbnailFromMappedBuffer(
     return E_FAIL;
   }
 
-  if (format == L"SVG") {
-    using namespace QuickView;
-    if (filePathOrNull) {
-      std::unique_ptr<RawImageFrame> pFrame(new (std::nothrow) RawImageFrame());
-      if (!pFrame)
-        return E_OUTOFMEMORY;
-
-      HRESULT hr = LoadToFrame(filePathOrNull, pFrame.get(), nullptr, targetSize,
-                               targetSize, &pData->loaderName, {}, {});
-      if (SUCCEEDED(hr) && pFrame->svg &&
-          (pFrame->IsSvg() || pFrame->IsWebView())) {
-        // Complex SVG (WebView): CapturePreview via shared/STA offscreen WebView2.
-        if (pFrame->IsWebView()) {
-          // Prefer unmodified raw XML when available (non-gzipped) so CSS/styles stay intact.
-          std::vector<uint8_t> rawSvgVec;
-          const std::vector<uint8_t> *webXml = &pFrame->svg->xmlData;
-          if (mappedData && mappedSize > 0 &&
-              !(mappedSize >= 2 && mappedData[0] == 0x1F && mappedData[1] == 0x8B)) {
-            rawSvgVec.assign(mappedData, mappedData + mappedSize);
-            webXml = &rawSvgVec;
-          }
-          hr = WebViewThumbService::Instance().RasterizeSvgToThumb(
-              *webXml, pFrame->svg->viewBoxW, pFrame->svg->viewBoxH,
-              targetSize, pData, false, 6000u);
-          if (FAILED(hr) || !pData->isValid) {
-            pData->isValid = false;
-            pData->pixels.clear();
-            const std::string_view sv(reinterpret_cast<const char *>(webXml->data()), webXml->size());
-            if (HasD2dBreakingSvgFeatures(sv)) {
-              return E_FAIL;
-            }
-            hr = RasterizeSvgThumbnail(*webXml, pFrame->svg->viewBoxW,
-                                       pFrame->svg->viewBoxH, targetSize, pData, false);
-          }
-        } else {
-          hr = RasterizeSvgThumbnail(pFrame->svg->xmlData, pFrame->svg->viewBoxW,
-                                     pFrame->svg->viewBoxH, targetSize, pData, true);
-        }
-      } else if (SUCCEEDED(hr) && pFrame->pixels && pFrame->width > 0 &&
-                 pFrame->height > 0) {
-        pData->width = pFrame->width;
-        pData->height = pFrame->height;
-        pData->stride = pFrame->stride;
-        pData->pixels.resize(static_cast<size_t>(pFrame->stride) *
-                             pFrame->height);
-        memcpy(pData->pixels.data(), pFrame->pixels, pData->pixels.size());
-        pData->isValid = true;
-        pData->isBlurry = false;
-      }
-      if (SUCCEEDED(hr) && pData->isValid) {
-        pData->isPremultiplied = true;
-        PopulateThumbOriginalInfo(headerInfo, fallbackFileSize, pData);
-        return S_OK;
-      }
-      pData->isValid = false;
-      pData->pixels.clear();
-      return E_FAIL;
-    }
-    if (mappedData && mappedSize > 0) {
-      std::vector<uint8_t> inflated;
-      const uint8_t *xmlPtr = mappedData;
-      size_t xmlLen = mappedSize;
-      if (mappedSize >= 2 && mappedData[0] == 0x1F && mappedData[1] == 0x8B) {
-        if (!InflateGzip(mappedData, mappedSize, inflated) || inflated.empty()) {
-          return E_FAIL;
-        }
-        xmlPtr = inflated.data();
-        xmlLen = inflated.size();
-      }
-      float svgW = 512.0f, svgH = 512.0f;
-      ParseSvgDimensions(std::string_view(reinterpret_cast<const char *>(xmlPtr), xmlLen), svgW, svgH);
-      HRESULT hr = CImageLoader::RasterizeSvgToPixels(
-          xmlPtr, xmlLen, svgW, svgH, targetSize, pData);
-      if (SUCCEEDED(hr) && pData->isValid) {
-        pData->origWidth = static_cast<int>(std::lround(svgW));
-        pData->origHeight = static_cast<int>(std::lround(svgH));
-        pData->loaderName = L"Direct2D SVG";
-        pData->isPremultiplied = true;
-        PopulateThumbOriginalInfo(headerInfo, fallbackFileSize, pData);
-        return S_OK;
-      }
-    }
-    return E_FAIL;
-  }
 
   // 1. Unified Codec Dispatch (Primary)
   if (checkCancel && checkCancel())
@@ -6367,114 +5825,11 @@ HRESULT CImageLoader::LoadThumbnail(LPCWSTR filePath, int targetSize,
   uint32_t multiPageIndex = 0;
   const bool isMultiPageVirtual = ResolveMultiPageVirtualPath(filePath, multiHostPath, multiPageIndex);
 
-  if (pathStr.find(L"|") != std::wstring::npos && !isMultiPageVirtual) {
-    std::wstring archivePath;
-    size_t entryIndex;
-    if (FileNavigator::ParseVirtualPath(pathStr, archivePath, entryIndex)) {
-      QV_LOG("LoadThumbnail_Archive",
-             TraceLoggingWideString(archivePath.c_str(), "Archive"),
-             TraceLoggingUInt64(entryIndex, "Index"));
-      QuickView::IArchive *archive = g_navigator.GetArchive();
-      std::shared_ptr<QuickView::IArchive> cachedArchive;
-      if (!archive || archivePath != g_navigator.m_archivePath) {
-        cachedArchive = QuickView::IArchive::OpenCached(archivePath);
-        archive = cachedArchive.get();
-      }
-      if (archive && archive->IsValid() &&
-          entryIndex < archive->GetEntryCount()) {
-        const auto &entry = archive->GetEntry(entryIndex);
-        if (entry.uncompSize > 0 && entry.uncompSize <= 64ULL * 1024ULL * 1024ULL) {
-          extractedData.resize(static_cast<size_t>(entry.uncompSize));
-          size_t written = archive->ExtractEntry(entryIndex, extractedData.data(),
-                                                 extractedData.size());
-          if (written > 0) {
-            mappedData = extractedData.data();
-            mappedSize = written;
-            QV_LOG("LoadThumbnail_Extracted",
-                   TraceLoggingUInt64(mappedSize, "Size"));
-          } else {
-            QV_LOG("LoadThumbnail_ExtractFailed",
-                   TraceLoggingWideString(archivePath.c_str(), "Archive"));
-          }
-        }
-      }
-    }
-  }
 
   const wchar_t* thumbTargetPath = isMultiPageVirtual ? multiHostPath.c_str() : filePath;
-  if (pathStr.find(L"|") == std::wstring::npos || isMultiPageVirtual) {
-    const bool checkPdfMagic =
-        (headerInfo.format == L"PDF") ||
-        headerInfo.format.empty() ||
-        (headerInfo.format == L"Unknown");
-    if (QuickView::IsDocumentPath(thumbTargetPath) ||
-        (checkPdfMagic && DetectFormatFromContent(thumbTargetPath) == L"PDF")) {
-      QuickView::RawImageFrame pdfThumb;
-      if (SUCCEEDED(QuickView::PdfDecoder::RenderPage(
-              thumbTargetPath, isMultiPageVirtual ? multiPageIndex : 0u,
-              static_cast<uint32_t>((std::max)(targetSize, 64)), pdfThumb, nullptr)) &&
-          pdfThumb.pixels && pdfThumb.width > 0 && pdfThumb.height > 0) {
-        pData->width = pdfThumb.width;
-        pData->height = pdfThumb.height;
-        pData->stride = pdfThumb.stride;
-        pData->pixels.assign(pdfThumb.pixels,
-                             pdfThumb.pixels + static_cast<size_t>(pdfThumb.stride) * pdfThumb.height);
-        pData->origWidth = pdfThumb.width;
-        pData->origHeight = pdfThumb.height;
-        pData->fileSize = fallbackFileSize;
-        pData->loaderName = L"Windows.Data.Pdf";
-        pData->isValid = true;
-        pData->isPremultiplied = true;
-        return S_OK;
-      }
-      return E_FAIL;
-    }
-  }
 
   if (pathStr.find(L"|") == std::wstring::npos && !isMultiPageVirtual) {
     const std::wstring_view rawExt = QuickView::ExtensionOf(pathStr);
-    if (QuickView::ExtEqualsIgnoreCase(rawExt, L".cbz") ||
-        QuickView::ExtEqualsIgnoreCase(rawExt, L".cbr")) {
-      if (auto arc = QuickView::IArchive::OpenCached(pathStr); arc && arc->IsValid()) {
-        size_t bestIdx = SIZE_MAX;
-        std::wstring bestName;
-        const size_t cnt = arc->GetEntryCount();
-        for (size_t i = 0; i < cnt; ++i) {
-          if (checkCancel && checkCancel())
-            return E_ABORT;
-          const auto &ent = arc->GetEntry(i);
-          if (ent.uncompSize == 0 ||
-              ent.uncompSize > 64ULL * 1024ULL * 1024ULL)
-            continue;
-          std::wstring ename = arc->GetEntryName(i);
-          if (!QuickView::IsSupportedExtension(QuickView::ExtensionOf(ename)))
-            continue;
-          if (bestIdx == SIZE_MAX || _wcsicmp(ename.c_str(), bestName.c_str()) < 0) {
-            bestIdx = i;
-            bestName = std::move(ename);
-          }
-        }
-        if (bestIdx != SIZE_MAX) {
-          const auto &ent = arc->GetEntry(bestIdx);
-          std::vector<uint8_t> coverBuf(static_cast<size_t>(ent.uncompSize));
-          const size_t got =
-              arc->ExtractEntry(bestIdx, coverBuf.data(), coverBuf.size());
-          if (got > 0 &&
-              SUCCEEDED(LoadThumbnailFromMemory(coverBuf.data(), got,
-                                                bestName.c_str(), targetSize,
-                                                pData, allowSlow, checkCancel)) &&
-              pData->isValid) {
-            if (fallbackFileSize > 0)
-              pData->fileSize = fallbackFileSize;
-            if (pData->loaderName.empty())
-              pData->loaderName = L"Archive Cover";
-            return S_OK;
-          }
-        }
-      }
-      return E_FAIL;
-    }
-
     // Zero-full-map fast paths for large local images (> 8..32 MiB)
     std::wstring fastFmt = headerInfo.format;
     if (fastFmt.empty() || fastFmt == L"Unknown")
@@ -6484,32 +5839,7 @@ HRESULT CImageLoader::LoadThumbnail(LPCWSTR filePath, int targetSize,
             ? fallbackFileSize
             : static_cast<uint64_t>(QuickView::QueryFileSize(filePath));
 
-    if ((fastFmt == L"PSD" || QuickView::ExtEqualsIgnoreCase(rawExt, L".psd") ||
-         QuickView::ExtEqualsIgnoreCase(rawExt, L".psb")) &&
-        fsize > 8ULL * 1024ULL * 1024ULL) {
-      std::vector<uint8_t> psdJpeg;
-      bool psdThumbIsBgr = false;
-      if (PreviewExtractor::ExtractFromPSDFile(filePath, psdJpeg, &psdThumbIsBgr) &&
-          SUCCEEDED(LoadThumbJPEGFromMemory(psdJpeg.data(), psdJpeg.size(),
-                                            targetSize, pData)) &&
-          pData->isValid) {
-        if (psdThumbIsBgr) {
-          for (int py = 0; py < pData->height; ++py) {
-            uint8_t* row = pData->pixels.data() + static_cast<size_t>(py) * pData->stride;
-            for (int px = 0; px < pData->width; ++px) {
-              std::swap(row[static_cast<size_t>(px) * 4u + 0u],
-                        row[static_cast<size_t>(px) * 4u + 2u]);
-            }
-          }
-        }
-        DownscaleThumbDataIfNeeded(pData, targetSize);
-        pData->loaderName = L"PSD Preview (Header)";
-        pData->isBlurry = false;
-        pData->isPremultiplied = false;
-        PopulateThumbOriginalInfo(headerInfo, fsize, pData);
-        return S_OK;
-      }
-    } else if ((fastFmt == L"GIF" || QuickView::ExtEqualsIgnoreCase(rawExt, L".gif")) &&
+    if ((fastFmt == L"GIF" || QuickView::ExtEqualsIgnoreCase(rawExt, L".gif")) &&
                fsize > 8ULL * 1024ULL * 1024ULL) {
       QuickView::MappedFile gifMap(filePath);
       const uint8_t* gifPtr = nullptr;
@@ -6795,7 +6125,6 @@ HRESULT CImageLoader::LoadThumbnailFromMemory(const uint8_t *data, size_t size,
     else if (pathLower.ends_with(L".heic") || pathLower.ends_with(L".heif") || pathLower.ends_with(L".hif")) format = L"HEIC";
     else if (pathLower.ends_with(L".ico")) format = L"ICO";
     else if (pathLower.ends_with(L".cur")) format = L"CUR";
-    else if (QuickView::IsRawExtension(QuickView::ExtensionOf(pathLower))) format = L"RAW";
   }
 
   ImageHeaderInfo headerInfo;
@@ -6834,234 +6163,6 @@ HRESULT CImageLoader::LoadThumbnailFromMemory(const uint8_t *data, size_t size,
       static_cast<uint64_t>(size), nullptr, pathLower, format, targetSize, pData, allowSlow,
       checkCancel);
 }
-#if 0  // Debris Deletion Start
-// namespace Debris { HRESULT Garbage() { ...
-    pData->isValid = false;
-    
-    // Get file size (cheap)
-    // Actually we iterate file path anyway. But if we read to vector, we know size.
-    // If we use WIC, we might not know size unless we query file.
-    // Query file size via Win32 attribute probe
-    // But most paths read vector.
-    
-    // Detect format
-    std::wstring format = DetectFormatFromContent(filePath);
-
-    // [Phase 6] Surgical Optimizations
-    
-    // Check IO Cost FIRST
-    uintmax_t fsize = QuickView::QueryFileSize(filePath);
-
-    // [STE] Universal Scout Lane Hard Limit
-    // If Scout Lane (!allowSlow) AND file > 10MB, ABORT immediately.
-    // This prevents ANY IO for large files, ensuring near-zero latency.
-    // 10MB reads take ~50-100ms on HDD, which exceeds our 50ms budget.
-    if (!allowSlow && fsize > 10 * 1024 * 1024) {
-        return E_ABORT;
-    }
-
-    // [v4.2] Unified Codec Dispatch
-    
-    // Scout Limits (Circuit Breaker)
-    if (!allowSlow) {
-        if (format == L"JXL" && fsize > 3 * 1024 * 1024) return E_ABORT;
-        if (format == L"AVIF" && fsize > 5 * 1024 * 1024) return E_ABORT;
-        if (format == L"WebP" && fsize > 5 * 1024 * 1024) return E_ABORT;
-        if (format == L"PNG") return E_ABORT; // Strict
-        if (format == L"GIF" && fsize > 2 * 1024 * 1024) return E_ABORT;
-        if (format == L"JPEG" && fsize > 5 * 1024 * 1024) return E_ABORT;
-    }
-
-    DecodeContext ctx;
-    ctx.forcePreview = true;
-    ctx.targetWidth = targetSize;
-    ctx.targetHeight = targetSize;
-    ctx.allocator.ctx = pData;
-    ctx.allocator.pfn = [](void* c, size_t s) -> uint8_t* { auto* d = static_cast<ThumbData*>(c); d->pixels.resize(s); return d->pixels.data(); };
-    ctx.freeFunc.ctx = pData;
-    ctx.freeFunc.pfn = [](void* c, uint8_t*) { static_cast<ThumbData*>(c)->pixels.clear(); };
-    ctx.pLoaderName = nullptr; 
-    // Capture loader name if possible? pData->loaderName is wstring.
-    // DecodeContext uses std::wstring*.
-    std::wstring loaderName;
-    ctx.pLoaderName = &loaderName;
-    std::wstring fmtDetails;
-    ctx.pFormatDetails = &fmtDetails;
-
-    DecodeResult res;
-    HRESULT hr = LoadImageUnified(filePath, ctx, res);
-    
-    if (SUCCEEDED(hr)) {
-        pData->width = res.width;
-        pData->height = res.height;
-        pData->stride = res.stride;
-        pData->isValid = true;
-        pData->isBlurry = true; // Assumed for thumbnail (preview/scaled)
-        pData->fileSize = fsize;
-        
-        if (!loaderName.empty()) pData->loaderName = loaderName;
-        else pData->loaderName = L"Unified";
-        
-        return S_OK;
-    }
-
-    // Recalculate Extension for Fallbacks (PSD/HEIC)
-    std::wstring ext = filePath;
-    size_t dot = ext.find_last_of(L'.');
-    bool isPsd = false;
-    bool isHeic = false;
-    if (dot != std::wstring::npos) {
-        std::wstring e = ext.substr(dot);
-        std::transform(e.begin(), e.end(), e.begin(), ::towlower);
-        isPsd = (e == L".psd" || e == L".psb");
-        isHeic = (e == L".heic" || e == L".heif" || e == L".hif");
-    }
-        
-        // [STE Level 1] PSD: Use PreviewExtractor
-        if (isPsd) {
-            std::vector<uint8_t> buf;
-            if (!ReadFileToVector(filePath, buf)) {
-                return E_ABORT;
-            }
-            
-            PreviewExtractor::ExtractedData exData;
-            if (PreviewExtractor::ExtractFromPSD(buf.data(), buf.size(), exData) && exData.IsValid()) {
-                if (SUCCEEDED(LoadThumbJPEGFromMemory(exData.pData, exData.size, targetSize, pData))) {
-                    pData->fileSize = buf.size();
-                    return S_OK;
-                }
-            }
-            
-            return E_ABORT;
-        }
-        
-        // HEIC: Allow Exif extraction attempt (small files only in Scout mode)
-        if (isHeic) {
-            if (!allowSlow && fsize > 5 * 1024 * 1024) {
-                return E_ABORT;
-            }
-            
-            std::vector<uint8_t> buf;
-            if (ReadFileToVector(filePath, buf)) {
-                PreviewExtractor::ExtractedData exData;
-                if (PreviewExtractor::ExtractFromHEIC(buf.data(), buf.size(), exData) && exData.IsValid()) {
-                    if (SUCCEEDED(LoadThumbJPEGFromMemory(exData.pData, exData.size, targetSize, pData))) {
-                        pData->fileSize = buf.size();
-                        return S_OK;
-                    }
-                }
-            }
-            // HEIC extraction failed - let AVIF handler or WIC fallback try
-        }
-    }
-
-    // 2. Fallback Path (WIC Scaler for everything else)
-    
-    // [STE] Scout Lane: NEVER use WIC fallback (it does full decode)
-    if (!allowSlow) {
-        return E_ABORT;
-    }
-    
-    // Fail Fast: Check Dimensions to prevent OOM on massive files (e.g. 20k x 20k)
-    {
-        ComPtr<IWICBitmapDecoder> decoder;
-        if (SUCCEEDED(m_wicFactory->CreateDecoderFromFilename(filePath, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder))) {
-            ComPtr<IWICBitmapFrameDecode> frame;
-            if (SUCCEEDED(decoder->GetFrame(0, &frame))) {
-                UINT w = 0, h = 0;
-                frame->GetSize(&w, &h);
-                if (w > 16384 || h > 16384) {
-                     return E_OUTOFMEMORY;
-                }
-            }
-        }
-    }
-
-    ComPtr<IWICBitmapSource> source;
-    HRESULT hr = LoadFromFile(filePath, &source); 
-    
-    if (FAILED(hr) || !source) return hr;
-
-    // Scale
-    UINT origW, origH;
-    source->GetSize(&origW, &origH);
-    if (origW == 0 || origH == 0) return E_FAIL;
-
-    // Compute ratio to fill targetSize (Center Crop style needs slightly larger coverage? 
-    // Or just fit? Gallery uses Center Crop. So we should scale such that MIN(w,h) >= targetSize.
-    // Let's ensure both dims >= targetSize if possible, or at least one matches?
-    // Actually for center crop, we need the *smaller* dimension to be at least targetSize.
-    // wait, if we request targetSize, we usually mean the cell size.
-    // let's aim for the image covering targetSize x targetSize.
-    // So scale factor = max(targetSize/w, targetSize/h).
-    
-    double ratio = std::max((double)targetSize / origW, (double)targetSize / origH);
-    
-    UINT newW, newH;
-    if (ratio >= 1.0) {
-        // Image is smaller than thumbnail slot? Keep original (don't upscale bloat)
-        // Or upscale if needed? Let's just keep original effectively.
-        // Actually WIC Scaler handles upscaling too.
-        // If image is tiny, maybe just use it.
-        newW = origW; 
-        newH = origH;
-    } else {
-        newW = (UINT)(origW * ratio);
-        newH = (UINT)(origH * ratio);
-        if (newW < 1) newW = 1;
-        if (newH < 1) newH = 1;
-    }
-    
-    // For Float/Half formats, WIC Scaler throws WinRT originate error (not supported).
-    WICPixelFormatGUID sourceFormat;
-    source->GetPixelFormat(&sourceFormat);
-    
-    if (IsWicFloatOrHalfFormat(sourceFormat)) {
-        // We cannot natively scale this format in WIC. 
-        // Fail fast so the pipeline falls back to full image load and GPU downscale.
-        return E_FAIL;
-    }
-    
-    // WIC Scaler
-    ComPtr<IWICBitmapScaler> scaler;
-    if (FAILED(m_wicFactory->CreateBitmapScaler(&scaler))) return E_FAIL;
-    
-    if (FAILED(scaler->Initialize(source.Get(), newW, newH, WICBitmapInterpolationModeFant))) return E_FAIL;
-
-    // Format Converter (Ensure PBGRA/BGRA for D2D)
-    ComPtr<IWICFormatConverter> converter;
-    if (FAILED(m_wicFactory->CreateFormatConverter(&converter))) return E_FAIL;
-    
-    if (FAILED(converter->Initialize(scaler.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.f, WICBitmapPaletteTypeMedianCut))) return E_FAIL;
-
-    // Copy to raw buffer
-    pData->width = newW;
-    pData->height = newH;
-    pData->stride = newW * 4;
-    pData->pixels.resize((size_t)pData->stride * newH);
-
-    hr = converter->CopyPixels(nullptr, pData->stride, (UINT)pData->pixels.size(), pData->pixels.data());
-    if (SUCCEEDED(hr)) {
-        pData->origWidth = origW;
-        pData->origHeight = origH;
-        // FileSize?
-        // Check file manually
-        WIN32_FILE_ATTRIBUTE_DATA fad;
-        if (GetFileAttributesEx(filePath, GetFileExInfoStandard, &fad)) {
-            pData->fileSize = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
-        }
-        pData->isValid = true;
-    }
-    return hr;
-}
-
-// ============================================================================
-// Internal Helper: Unified WebP Loading (Static + Anim + Scaling)
-// ============================================================================
-// ============================================================================
-// [v4.2] Codec::WebP Implementation (Migrated)
-// ============================================================================
-#endif // Debris Deletion End
 
 namespace QuickView {
 // [v6.0] Helper for EasyExif population
@@ -7512,7 +6613,6 @@ HRESULT CImageLoader::LoadAVIF(LPCWSTR filePath, IWICBitmap **ppBitmap,
   avifResult result =
       avifDecoderSetIOMemory(decoder, avifBuf.data(), avifBuf.size());
   if (result != AVIF_RESULT_OK) {
-    QV_LOG("AVIF_Decode", TraceLoggingString("SetIOMemory Failed", "Action"));
     avifDecoderDestroy(decoder);
     return E_FAIL;
   }
@@ -7520,7 +6620,6 @@ HRESULT CImageLoader::LoadAVIF(LPCWSTR filePath, IWICBitmap **ppBitmap,
   // Parse
   result = avifDecoderParse(decoder);
   if (result != AVIF_RESULT_OK) {
-    QV_LOG("AVIF_Decode", TraceLoggingString("Parse Failed", "Action"));
     avifDecoderDestroy(decoder);
     return E_FAIL;
   }
@@ -7528,7 +6627,6 @@ HRESULT CImageLoader::LoadAVIF(LPCWSTR filePath, IWICBitmap **ppBitmap,
   // Next Image (Frame 0)
   result = avifDecoderNextImage(decoder);
   if (result != AVIF_RESULT_OK) {
-    QV_LOG("AVIF_Decode", TraceLoggingString("NextImage Failed", "Action"));
     avifDecoderDestroy(decoder);
     return E_FAIL;
   }
@@ -7580,7 +6678,6 @@ HRESULT CImageLoader::LoadAVIF(LPCWSTR filePath, IWICBitmap **ppBitmap,
   pLock.Reset(); // Unlock
 
   if (result != AVIF_RESULT_OK) {
-    QV_LOG("AVIF_Decode", TraceLoggingString("YUVToRGB Failed", "Action"));
     avifDecoderDestroy(decoder);
     return E_FAIL;
   }
@@ -7833,172 +6930,6 @@ HRESULT CImageLoader::LoadJXL(LPCWSTR filePath, IWICBitmap **ppBitmap,
   return hr;
 }
 
-// ----------------------------------------------------------------------------
-// RAW (LibRaw)
-// ----------------------------------------------------------------------------
-HRESULT CImageLoader::LoadRaw(LPCWSTR filePath, IWICBitmap **ppBitmap,
-                              bool forceFullDecode,
-                              [[maybe_unused]] ImageMetadata *pMetadata) {
-  if (!filePath || !ppBitmap)
-    return E_INVALIDARG;
-
-  // Allocate LibRaw on heap to avoid ~750 KB stack frame overflow
-  std::unique_ptr<LibRaw> rawPtr(new (std::nothrow) LibRaw());
-  if (!rawPtr)
-    return E_OUTOFMEMORY;
-  LibRaw &RawProcessor = *rawPtr;
-#ifdef _WIN32
-  if (RawProcessor.open_file(filePath) != LIBRAW_SUCCESS)
-    return E_FAIL;
-#else
-  std::string pathUtf8;
-  int len = WideCharToMultiByte(CP_UTF8, 0, filePath, -1, NULL, 0, NULL, NULL);
-  if (len > 0) {
-    pathUtf8.resize(len);
-    WideCharToMultiByte(CP_UTF8, 0, filePath, -1, &pathUtf8[0], len, NULL, NULL);
-    pathUtf8.pop_back();
-  }
-  if (RawProcessor.open_file(pathUtf8.c_str()) != LIBRAW_SUCCESS)
-    return E_FAIL;
-#endif
-
-  // [Fix] Capture RAW orientation early (same mapping as LoadImageUnified RAW Codec)
-  int flip = RawProcessor.imgdata.sizes.flip;
-  int exifOrientation = 1;
-  if (flip == 3)
-    exifOrientation = 3; // 180
-  else if (flip == 6)
-    exifOrientation = 6; // 90 CW
-  else if (flip == 5)
-    exifOrientation = 8; // 90 CCW
-  else if (flip == 1)
-    exifOrientation = 2; // Flip X
-  else if (flip == 2)
-    exifOrientation = 4; // Flip Y
-  else if (flip == 4)
-    exifOrientation = 5; // Transpose
-  else if (flip == 7)
-    exifOrientation = 7; // Transverse
-
-  // 1. Try Unpack Thumbnail (Embedded Preview) - FASTEST
-  if (!forceFullDecode && RawProcessor.unpack_thumb() == LIBRAW_SUCCESS) {
-    int err = 0;
-    libraw_processed_image_t *thumb = RawProcessor.dcraw_make_mem_thumb(&err);
-
-    if (thumb) {
-      if (thumb->type == LIBRAW_IMAGE_JPEG) {
-        // High-compatibility TurboJPEG decompression (Consistent with RawCodec::Load)
-        DecodeContext ctx;
-        ctx.allocator.pfn = [](void *, size_t s) -> uint8_t * {
-          return new (std::nothrow) uint8_t[s];
-        };
-        ctx.freeFunc.pfn = [](void *, uint8_t *p) { delete[] p; };
-
-        DecodeResult result;
-        HRESULT hr = JPEG::Load(reinterpret_cast<const uint8_t *>(thumb->data),
-                                thumb->data_size, ctx, result);
-        if (SUCCEEDED(hr) && result.pixels && result.width > 0 && result.height > 0) {
-          hr = CreateWICBitmapCopy(
-              result.width, result.height, GUID_WICPixelFormat32bppBGRA,
-              result.stride, (UINT)(result.stride * result.height),
-              result.pixels, ppBitmap);
-          ctx.freeFunc(result.pixels);
-          if (SUCCEEDED(hr)) {
-            g_lastExifOrientation = (result.metadata.ExifOrientation > 1)
-                                        ? result.metadata.ExifOrientation
-                                        : exifOrientation;
-            RawProcessor.dcraw_clear_mem(thumb);
-            return S_OK; // Success with TurboJPEG Embedded Preview!
-          }
-        } else if (result.pixels) {
-          ctx.freeFunc(result.pixels);
-        }
-      } else if (thumb->type == LIBRAW_IMAGE_BITMAP) {
-        // Bitmap Thumbnail (RGB 24bpp -> BGRA 32bpp standalone copy via Google Highway SIMD)
-        if (thumb->bits == 8 && thumb->colors == 3) {
-          const UINT width = thumb->width;
-          const UINT height = thumb->height;
-          const UINT dstStride = width * 4;
-          std::vector<uint8_t> bgraPixels((size_t)dstStride * height);
-          ImageLoaderSimd::ConvertRGBToBGRA(reinterpret_cast<const uint8_t*>(thumb->data), bgraPixels.data(), width, height, dstStride);
-          HRESULT hr = CreateWICBitmapCopy(
-              width, height, GUID_WICPixelFormat32bppBGRA, dstStride,
-              (UINT)bgraPixels.size(), bgraPixels.data(), ppBitmap);
-          if (SUCCEEDED(hr)) {
-            g_lastExifOrientation = exifOrientation;
-            RawProcessor.dcraw_clear_mem(thumb);
-            return hr; // Success with Bitmap Preview!
-          }
-        }
-      }
-      RawProcessor.dcraw_clear_mem(thumb);
-    }
-  }
-
-  // 2. Full RAW Decode (LibRaw Demosaic)
-  RawProcessor.imgdata.params.use_camera_wb = 1;
-  RawProcessor.imgdata.params.use_auto_wb = 1; // Fallback to Auto-WB if camera WB is missing
-  RawProcessor.imgdata.params.use_camera_matrix = 3; // Use camera color matrix
-  RawProcessor.imgdata.params.no_auto_bright = 1; // Disable auto brightness guessing
-  RawProcessor.imgdata.params.highlight = 0; // Natural highlight clip
-  RawProcessor.imgdata.params.exp_correc = 0; // Preserve linear dynamic range
-  RawProcessor.imgdata.params.exp_shift = 1.0f;
-  RawProcessor.imgdata.params.gamm[0] = 1.0 / 2.222; // Standard sRGB Gamma curve
-  RawProcessor.imgdata.params.gamm[1] = 4.5;
-  RawProcessor.imgdata.params.user_qual = 2; // AHD (Standard Quality)
-  RawProcessor.imgdata.params.half_size = 0;
-  RawProcessor.imgdata.params.output_bps = 8; // Guarantee 8-bit output
-  RawProcessor.imgdata.params.output_color = 1; // Guarantee sRGB
-  RawProcessor.imgdata.params.user_flip = 0; // Sensor orientation (UI handles rotation)
-
-  if (RawProcessor.unpack() != LIBRAW_SUCCESS)
-    return E_FAIL;
-  if (RawProcessor.dcraw_process() != LIBRAW_SUCCESS)
-    return E_FAIL;
-
-  libraw_processed_image_t *image = RawProcessor.dcraw_make_mem_image();
-  if (!image)
-    return E_FAIL;
-
-  HRESULT hr = E_FAIL;
-
-  if (image->type == LIBRAW_IMAGE_BITMAP && image->colors == 3) {
-    const UINT width = image->width;
-    const UINT height = image->height;
-    const UINT dstStride = width * 4;
-    std::vector<uint8_t> bgraPixels((size_t)dstStride * height);
-    uint8_t* dst = bgraPixels.data();
-
-    if (image->bits == 8) {
-      // Highway SIMD + OpenMP multi-core accelerated conversion
-      ImageLoaderSimd::ConvertRGBToBGRA(reinterpret_cast<const uint8_t*>(image->data), dst, width, height, dstStride);
-    } else if (image->bits == 16) {
-      const uint16_t* src = reinterpret_cast<const uint16_t*>(image->data);
-      for (UINT y = 0; y < height; ++y) {
-        const uint16_t* s = src + (size_t)y * (width * 3);
-        uint8_t* d = dst + (size_t)y * dstStride;
-        for (UINT x = 0; x < width; ++x) {
-          d[x * 4 + 0] = static_cast<uint8_t>(s[x * 3 + 2] >> 8); // B
-          d[x * 4 + 1] = static_cast<uint8_t>(s[x * 3 + 1] >> 8); // G
-          d[x * 4 + 2] = static_cast<uint8_t>(s[x * 3 + 0] >> 8); // R
-          d[x * 4 + 3] = 255;                                     // A
-        }
-      }
-    }
-
-    hr = CreateWICBitmapCopy(width, height, GUID_WICPixelFormat32bppBGRA,
-                             dstStride, (UINT)bgraPixels.size(), bgraPixels.data(),
-                             ppBitmap);
-  }
-
-  if (SUCCEEDED(hr)) {
-    // Bitmap is un-rotated (user_flip=0). Store real orientation.
-    g_lastExifOrientation = exifOrientation;
-  }
-
-  RawProcessor.dcraw_clear_mem(image);
-  return hr;
-}
 
 HRESULT CImageLoader::LoadToMemory(LPCWSTR filePath, IWICBitmap **ppBitmap,
                                    std::wstring *pLoaderName,
@@ -8107,112 +7038,12 @@ HRESULT CImageLoader::LoadToMemory(LPCWSTR filePath, IWICBitmap **ppBitmap,
         *pLoaderName = L"Wuffs WBMP";
       return S_OK;
     }
-  } else if (detectedFmt == L"PSD") {
-    HRESULT hr = LoadStbImage(filePath, ppBitmap);
-    if (SUCCEEDED(hr)) {
-      if (pLoaderName)
-        *pLoaderName = L"Stb Image (PSD)";
-      return S_OK;
-    }
-
-    // PSB path: try native composite decoder (Raw/RLE).
-    std::vector<uint8_t> psdBuf;
-    if (ReadFileToVector(filePath, psdBuf)) {
-      DecodeContext decodeCtx;
-      decodeCtx.allocator.pfn = [](void *, size_t s) -> uint8_t * {
-        return new (std::nothrow) uint8_t[s];
-      };
-      decodeCtx.freeFunc.pfn = [](void *, uint8_t *p) { delete[] p; };
-      decodeCtx.checkCancel = checkCancel;
-
-      DecodeResult decodeRes;
-      hr = QuickView::Codec::PsdComposite::Load(psdBuf.data(), psdBuf.size(),
-                                                decodeCtx, decodeRes);
-      if (SUCCEEDED(hr) && decodeRes.success && decodeRes.pixels) {
-        const UINT cb = static_cast<UINT>(decodeRes.stride * decodeRes.height);
-        hr = CreateWICBitmapFromMemory(
-            decodeRes.width, decodeRes.height, GUID_WICPixelFormat32bppPBGRA,
-            decodeRes.stride, cb, decodeRes.pixels, ppBitmap);
-        decodeCtx.freeFunc(decodeRes.pixels);
-        if (SUCCEEDED(hr)) {
-          if (pLoaderName)
-            *pLoaderName = decodeRes.metadata.LoaderName.empty()
-                               ? L"PSB Composite"
-                               : decodeRes.metadata.LoaderName;
-          return S_OK;
-        }
-      } else if (decodeRes.pixels) {
-        decodeCtx.freeFunc(decodeRes.pixels);
-      }
-
-      // Fallback to embedded JPEG preview if full composite decode fails.
-      PreviewExtractor::ExtractedData exData;
-      if (PreviewExtractor::ExtractFromPSD(psdBuf.data(), psdBuf.size(),
-                                           exData) &&
-          exData.IsValid() && exData.size <= static_cast<size_t>(MAXDWORD)) {
-        ComPtr<IWICStream> stream;
-        hr = m_wicFactory->CreateStream(&stream);
-        if (SUCCEEDED(hr)) {
-          hr = stream->InitializeFromMemory(const_cast<BYTE *>(exData.pData),
-                                            static_cast<DWORD>(exData.size));
-        }
-
-        ComPtr<IWICBitmapDecoder> decoder;
-        if (SUCCEEDED(hr)) {
-          hr = m_wicFactory->CreateDecoderFromStream(
-              stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &decoder);
-        }
-
-        ComPtr<IWICBitmapFrameDecode> frame;
-        if (SUCCEEDED(hr))
-          hr = decoder->GetFrame(0, &frame);
-
-        ComPtr<IWICFormatConverter> converter;
-        if (SUCCEEDED(hr))
-          hr = m_wicFactory->CreateFormatConverter(&converter);
-        if (SUCCEEDED(hr)) {
-          hr = converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA,
-                                     WICBitmapDitherTypeNone, nullptr, 0.f,
-                                     WICBitmapPaletteTypeMedianCut);
-        }
-        if (SUCCEEDED(hr)) {
-          hr = m_wicFactory->CreateBitmapFromSource(
-              converter.Get(), WICBitmapCacheOnLoad, ppBitmap);
-        }
-        if (SUCCEEDED(hr)) {
-          if (pLoaderName)
-            *pLoaderName = L"PSD Preview (Embedded JPEG)";
-          return S_OK;
-        }
-      }
-    }
-  } else if (detectedFmt == L"HDR") {
-    HRESULT hr = LoadStbImage(filePath, ppBitmap, true); // float
-    if (SUCCEEDED(hr)) {
-      if (pLoaderName)
-        *pLoaderName = L"Stb Image (HDR)";
-      return S_OK;
-    }
-  } else if (detectedFmt == L"PIC") {
-    HRESULT hr = LoadStbImage(filePath, ppBitmap);
-    if (SUCCEEDED(hr)) {
-      if (pLoaderName)
-        *pLoaderName = L"Stb Image (PIC)";
-      return S_OK;
-    }
   } else if (detectedFmt == L"PNM") {
     // Try Wuffs first (safer), fallback to Stb? Not needed, Wuffs covers well.
     HRESULT hr = LoadNetpbmWuffs(filePath, ppBitmap);
     if (SUCCEEDED(hr)) {
       if (pLoaderName)
         *pLoaderName = L"Wuffs NetPBM";
-      return S_OK;
-    }
-  } else if (detectedFmt == L"EXR") {
-    HRESULT hr = LoadTinyExrImage(filePath, ppBitmap);
-    if (SUCCEEDED(hr)) {
-      if (pLoaderName)
-        *pLoaderName = L"TinyEXR";
       return S_OK;
     }
   }
@@ -8233,35 +7064,9 @@ HRESULT CImageLoader::LoadToMemory(LPCWSTR filePath, IWICBitmap **ppBitmap,
     }
   }
 
-  // 2. Handle TIFF (CR2, NEF, ARW often identify as TIFF via Magic Bytes)
-  else if (detectedFmt == L"TIFF") {
-    // Check if it's actually a RAW file based on extension
-    if (QuickView::IsRawPath(path)) {
-      HRESULT hr = LoadRaw(filePath, ppBitmap, forceFullDecode);
-      if (SUCCEEDED(hr)) {
-        if (pLoaderName)
-          *pLoaderName =
-              forceFullDecode ? L"LibRaw (Full)" : L"LibRaw (Preview)";
-        return S_OK;
-      }
-    }
-    // If no RAW extension, fall through to WIC (Standard TIFF)
-  }
-
-  // RAW Check (no magic bytes usually reliable OR falls into Unknown)
+  // Extension fallbacks when the magic bytes were not recognised
   if (detectedFmt == L"Unknown") {
-    // Check extension
-    if (QuickView::IsRawPath(path)) {
-      HRESULT hr = LoadRaw(filePath, ppBitmap, forceFullDecode);
-      if (SUCCEEDED(hr)) {
-        if (pLoaderName)
-          *pLoaderName =
-              forceFullDecode ? L"LibRaw (Full)" : L"LibRaw (Preview)";
-        return S_OK;
-      }
-    }
-    // NanoSVG Removed
-    else if (path.ends_with(L".tga")) {
+    if (path.ends_with(L".tga")) {
       HRESULT hr = LoadTgaWuffs(filePath, ppBitmap);
       if (SUCCEEDED(hr)) {
         if (pLoaderName)
@@ -8273,27 +7078,6 @@ HRESULT CImageLoader::LoadToMemory(LPCWSTR filePath, IWICBitmap **ppBitmap,
       if (SUCCEEDED(hr)) {
         if (pLoaderName)
           *pLoaderName = L"libavif";
-        return S_OK;
-      }
-    } else if (path.ends_with(L".hdr") || path.ends_with(L".pic")) {
-      HRESULT hr = LoadStbImage(filePath, ppBitmap, true);
-      if (SUCCEEDED(hr)) {
-        if (pLoaderName)
-          *pLoaderName = L"Stb Image (HDR)";
-        return S_OK;
-      }
-    } else if (path.ends_with(L".exr")) {
-      HRESULT hr = LoadTinyExrImage(filePath, ppBitmap);
-      if (SUCCEEDED(hr)) {
-        if (pLoaderName)
-          *pLoaderName = L"TinyEXR";
-        return S_OK;
-      }
-    } else if (path.ends_with(L".psd") || path.ends_with(L".psb")) {
-      HRESULT hr = LoadStbImage(filePath, ppBitmap);
-      if (SUCCEEDED(hr)) {
-        if (pLoaderName)
-          *pLoaderName = L"Stb Image (PSD)";
         return S_OK;
       }
     }
@@ -8931,9 +7715,6 @@ static bool FindMpfSecondImage(const uint8_t *buf, size_t bufSize,
   }
 
   if (eoiOffset == 0 || eoiOffset + 2 >= bufSize) {
-    QV_LOG("UltraHDR_Scan",
-           TraceLoggingString("EOI Parsing Failed, Fallback to direct search",
-                              "Action"));
     offset = 2;
   } else {
     offset = eoiOffset + 2;
@@ -8944,15 +7725,10 @@ static bool FindMpfSecondImage(const uint8_t *buf, size_t bufSize,
     if (buf[i] == 0xFF && buf[i + 1] == 0xD8) {
       *outData = buf + i;
       *outSize = bufSize - i;
-      QV_LOG("UltraHDR_Scan",
-             TraceLoggingString("SecondSOI Found after EOI", "Action"),
-             TraceLoggingUInt64(i, "Offset"),
-             TraceLoggingUInt64(*outSize, "Size"));
       return true;
     }
   }
 
-  QV_LOG("UltraHDR_Scan", TraceLoggingString("SecondSOI NotFound", "Action"));
   return false;
 }
 
@@ -8963,8 +7739,6 @@ DecodeGainMapJpeg(const uint8_t *data, size_t size, const DecodeContext &ctx) {
   struct jpeg_error_mgr jerr;
   cinfo.err = jpeg_std_error(&jerr);
   jerr.error_exit = [](j_common_ptr ci) {
-    QV_LOG("UltraHDR_Decode",
-           TraceLoggingString("GainMap FatalError", "Action"));
     longjmp(*static_cast<jmp_buf *>(ci->client_data), 1);
   };
 
@@ -8978,8 +7752,6 @@ DecodeGainMapJpeg(const uint8_t *data, size_t size, const DecodeContext &ctx) {
   jpeg_create_decompress(&cinfo);
   jpeg_mem_src(&cinfo, data, (unsigned long)size);
   if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
-    QV_LOG("UltraHDR_Decode",
-           TraceLoggingString("ReadHeader Failed", "Action"));
     jpeg_destroy_decompress(&cinfo);
     return nullptr;
   }
@@ -9072,9 +7844,6 @@ static HRESULT Load(const uint8_t *pBuf, size_t bufSize,
          marker = marker->next) {
       // [UltraHDR Diagnostic]
       if (marker->marker == JPEG_APP0 + 1 || marker->marker == JPEG_APP0 + 2) {
-        QV_LOG("UltraHDR_Marker",
-               TraceLoggingInt32(marker->marker - JPEG_APP0, "AppN"),
-               TraceLoggingInt32((int)marker->data_length, "Len"));
       }
 
       // [UltraHDR Phase 1] Parse XMP while marker_list is alive
@@ -9100,9 +7869,7 @@ static HRESULT Load(const uint8_t *pBuf, size_t bufSize,
             ultraHdrPayload.sdrWidth = (uint32_t)cinfo.image_width;
             ultraHdrPayload.sdrHeight = (uint32_t)cinfo.image_height;
             ultraHdrPayloadParsed = true;
-            QV_LOG("UltraHDR_XMP", TraceLoggingString("Parsed OK", "Action"));
           } else {
-            QV_LOG("UltraHDR_XMP", TraceLoggingString("ParseFailed", "Action"));
           }
         }
       } else if (marker->marker == JPEG_APP0 + 2 &&
@@ -9351,8 +8118,6 @@ static HRESULT Load(const uint8_t *pBuf, size_t bufSize,
 
     if (!PrefersSdrTarget(ctx) && ultraHdrPayloadParsed && gainJpegData &&
         gainJpegSize > 0) {
-      QV_LOG("UltraHDR_Scan",
-             TraceLoggingString("MPF GainMap Found", "Action"));
       auto auxLayer =
           UltraHdr::DecodeGainMapJpeg(gainJpegData, gainJpegSize, ctx);
       if (auxLayer) {
@@ -10143,7 +8908,7 @@ static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
       // seconds before crashing.
       if (ctx.allowFakeBase &&
           bufferSize > 1024ULL * 1024ULL * 1024ULL) { // 1 GB limit
-        QV_LOG("JXL_DC", TraceLoggingString("TooLarge FakeStub", "Action"));
+        ;
         // We fake a 1x1 transparent pixel to satisfy the pipeline,
         // BUT we return the TRUE image dimensions to out results.
         // This ensures the Tile Engine correctly calculates regions.
@@ -10746,1163 +9511,7 @@ static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
 }
 } // namespace AVIF
 
-namespace RawCodec {
-// [v7.5] Optimized RAW Decoder (LibRaw)
-// Strategy: Prio Embedded Preview -> Fallback Half-Size -> Full Size (if
-// Forced)
-static HRESULT Load(LPCWSTR filePath, const DecodeContext &ctx,
-                    DecodeResult &result) {
-  // Allocate LibRaw on heap to avoid ~750 KB stack frame overflow
-  std::unique_ptr<LibRaw> rawPtr(new (std::nothrow) LibRaw());
-  if (!rawPtr)
-    return E_OUTOFMEMORY;
-  LibRaw &RawProcessor = *rawPtr;
 
-  // Debug: Entry point
-  QV_LOG("RawCodec_Load", TraceLoggingString("Enter", "Action"));
-
-  // [v9.3] Use wide-char path directly on Windows (fixes -100009 error)
-  // LibRaw on Windows supports open_file(const wchar_t*) overload
-#ifdef _WIN32
-  int openResult = RawProcessor.open_file(filePath);
-#else
-  // Fallback to UTF-8 for non-Windows
-  std::string pathUtf8;
-  int len = WideCharToMultiByte(CP_UTF8, 0, filePath, -1, NULL, 0, NULL, NULL);
-  if (len > 0) {
-    pathUtf8.resize(len);
-    WideCharToMultiByte(CP_UTF8, 0, filePath, -1, &pathUtf8[0], len, NULL,
-                        NULL);
-    pathUtf8.pop_back();
-  }
-  int openResult = RawProcessor.open_file(pathUtf8.c_str());
-#endif
-  if (openResult != LIBRAW_SUCCESS) {
-    QV_LOG("RawCodec_Load", TraceLoggingString("OpenFailed", "Action"),
-           TraceLoggingInt32(openResult, "Result"));
-    return E_FAIL;
-  }
-  QV_LOG("RawCodec_Load", TraceLoggingString("OpenOK", "Action"));
-
-  // [v10.1] Capture RAW orientation early
-  int flip = RawProcessor.imgdata.sizes.flip;
-  int exifOrientation = 1;
-  // Mapping: LibRaw internal flip enum -> EXIF orientation tag
-  if (flip == 3)
-    exifOrientation = 3; // 180
-  else if (flip == 6)
-    exifOrientation = 6; // 90 CW (Rotate 90)
-  else if (flip == 5)
-    exifOrientation = 8; // 90 CCW (Rotate 270)
-  else if (flip == 1)
-    exifOrientation = 2; // Flipped
-  else if (flip == 2)
-    exifOrientation = 4;
-  else if (flip == 4)
-    exifOrientation = 5;
-  else if (flip == 7)
-    exifOrientation = 7;
-  else
-    exifOrientation = 1;
-
-  result.metadata.ExifOrientation = exifOrientation;
-
-  // [v10.1] Force NOT flipping in LibRaw so UI Renderer can handle it with
-  // zero-copy/fast-path This ensures consistency with JPEG/WebP/PNG loaders
-  // which don't rotate pixels.
-  RawProcessor.imgdata.params.user_flip = 0;
-
-  // 2. Strategy Check
-  // Force Raw Logic: If enabled, we skip embedded preview and force full
-  // process. // [USER REQUEST]
-  bool forceRawStart = g_runtime.ForceRawDecode;
-
-  // If NOT forced, prioritize embedded preview extraction
-  if (!forceRawStart) {
-    int unpackResult = RawProcessor.unpack_thumb();
-
-    // Debug logging
-    QV_LOG("RawCodec_Load", TraceLoggingString("UnpackThumb", "Action"),
-           TraceLoggingInt32(unpackResult, "Result"));
-
-    if (unpackResult == LIBRAW_SUCCESS) {
-      libraw_processed_image_t *thumb = RawProcessor.dcraw_make_mem_thumb();
-
-      QV_LOG("RawCodec_Load", TraceLoggingString("ThumbInfo", "Action"),
-             TraceLoggingBool(thumb != nullptr, "HasThumb"),
-             TraceLoggingInt32(thumb ? thumb->type : -1, "Type"),
-             TraceLoggingInt32(thumb ? thumb->data_size : 0, "Size"));
-
-      if (thumb) {
-        if (thumb->type == LIBRAW_IMAGE_JPEG) {
-          // Delegate to Codec::JPEG
-          HRESULT hr =
-              JPEG::Load((uint8_t *)thumb->data, thumb->data_size, ctx, result);
-          if (SUCCEEDED(hr)) {
-            RawProcessor.dcraw_clear_mem(thumb);
-            // Override Metadata
-            result.metadata.LoaderName = L"LibRaw (Preview)";
-            // We keep the ExifOrientation from JPEG::Load or the one we
-            // captured above
-            if (result.metadata.ExifOrientation <= 1)
-              result.metadata.ExifOrientation = exifOrientation;
-            QV_LOG("RawCodec_Load",
-                   TraceLoggingString("PreviewJPEG OK", "Action"));
-            return S_OK;
-          }
-          QV_LOG("RawCodec_Load",
-                 TraceLoggingString("PreviewJPEG Failed", "Action"));
-        } else if (thumb->type == LIBRAW_IMAGE_BITMAP) {
-          // RGB Bitmap
-          if (thumb->bits == 8 && thumb->colors == 3) {
-            int w = thumb->width;
-            int h = thumb->height;
-            int stride = CalculateSIMDAlignedStride(w, 4);
-            size_t totalSize = (size_t)stride * h;
-
-            uint8_t *pixels = ctx.allocator(totalSize);
-            if (pixels) {
-              uint8_t *src = (uint8_t *)thumb->data;
-              uint8_t *dst = pixels;
-              ImageLoaderSimd::ConvertRGBToBGRA(src, dst, w, h, stride);
-
-              result.pixels = pixels;
-              result.width = w;
-              result.height = h;
-              result.stride = stride;
-              result.format = PixelFormat::BGRA8888;
-              result.success = true;
-              result.metadata.LoaderName = L"LibRaw (PreviewBmp)";
-              result.metadata.FormatDetails = L"Embedded Bitmap";
-              result.metadata.Width = w;
-              result.metadata.Height = h;
-              result.metadata.ExifOrientation =
-                  exifOrientation; // [Fix] Preserve orientation
-
-              RawProcessor.dcraw_clear_mem(thumb);
-              return S_OK;
-            }
-          }
-        }
-        RawProcessor.dcraw_clear_mem(thumb);
-      }
-    }
-  } // End embedded preview attempt
-
-  // 3. Decode Fallback (LibRaw Processing)
-  // "Extract failed then half size. Not active full size... unless forced."
-
-  if (ctx.checkCancel && ctx.checkCancel())
-    return E_ABORT;
-
-  // 1. Target Color Space & Gamma Mapping
-  int outputColor = 1; // Default sRGB
-  QuickView::ColorPrimaries outPrimaries = QuickView::ColorPrimaries::SRGB;
-
-  if (ctx.targetPrimaries == QuickView::ColorPrimaries::AdobeRGB) {
-    outputColor = 2; // Adobe RGB (1998)
-    outPrimaries = QuickView::ColorPrimaries::AdobeRGB;
-  } else if (ctx.targetPrimaries == QuickView::ColorPrimaries::DisplayP3) {
-    outputColor = 3; // Wide Gamut RGB (covers DCI-P3)
-    outPrimaries = QuickView::ColorPrimaries::DisplayP3;
-  } else if (ctx.targetPrimaries == QuickView::ColorPrimaries::ProPhotoRGB) {
-    outputColor = 4; // ProPhoto RGB (ROMM RGB)
-    outPrimaries = QuickView::ColorPrimaries::ProPhotoRGB;
-  }
-
-  RawProcessor.imgdata.params.output_color = outputColor;
-  RawProcessor.imgdata.params.use_camera_wb = 1;
-  RawProcessor.imgdata.params.use_auto_wb = 1; // Fallback to Auto-WB if Camera WB is missing
-  RawProcessor.imgdata.params.use_camera_matrix = 3; // Use camera color matrix
-  RawProcessor.imgdata.params.no_auto_bright = 1; // Disable auto brightness guessing
-  RawProcessor.imgdata.params.highlight = 0; // Natural highlight clip
-  RawProcessor.imgdata.params.exp_correc = 0; // Preserve linear dynamic range
-  RawProcessor.imgdata.params.exp_shift = 1.0f;
-  RawProcessor.imgdata.params.gamm[0] = 1.0 / 2.222; // Standard sRGB/P3 Gamma curve
-  RawProcessor.imgdata.params.gamm[1] = 4.5;
-  RawProcessor.imgdata.params.output_bps = 8; // Guarantee 8-bit output
-
-  // [v9.9] Optimize demosaic algorithm based on decode mode
-  if (g_runtime.ForceRawDecode) {
-    // Full Decode: Use AHD for quality
-    RawProcessor.imgdata.params.user_qual = 2; // AHD (Standard Quality)
-    RawProcessor.imgdata.params.half_size = 0;
-  } else {
-    // Preview Mode: Use faster Linear demosaic + Half Size
-    RawProcessor.imgdata.params.user_qual = 0; // Linear (Fastest)
-    RawProcessor.imgdata.params.half_size = 1;
-  }
-
-  if (RawProcessor.unpack() != LIBRAW_SUCCESS)
-    return E_FAIL;
-  if (ctx.checkCancel && ctx.checkCancel())
-    return E_ABORT;
-
-  if (RawProcessor.dcraw_process() != LIBRAW_SUCCESS)
-    return E_FAIL;
-  if (ctx.checkCancel && ctx.checkCancel())
-    return E_ABORT;
-
-  libraw_processed_image_t *image = RawProcessor.dcraw_make_mem_image();
-  if (!image)
-    return E_FAIL;
-
-  HRESULT hr = E_FAIL;
-
-  if (image->type == LIBRAW_IMAGE_BITMAP && image->bits == 8 &&
-      image->colors == 3) {
-    int w = image->width;
-    int h = image->height;
-    int stride = CalculateSIMDAlignedStride(w, 4);
-    size_t totalSize = (size_t)stride * h;
-
-    uint8_t *pixels = ctx.allocator(totalSize);
-    if (!pixels) {
-      RawProcessor.dcraw_clear_mem(image);
-      return E_OUTOFMEMORY;
-    }
-
-    // [v9.9] Convert RGB to BGRA with OpenMP parallelization
-    uint8_t *src = (uint8_t *)image->data;
-    uint8_t *dst = pixels;
-    ImageLoaderSimd::ConvertRGBToBGRA(src, dst, w, h, stride);
-
-    result.pixels = pixels;
-    result.width = w;
-    result.height = h;
-    result.stride = stride;
-    result.format = PixelFormat::BGRA8888;
-    result.success = true;
-    result.metadata.colorInfo.primaries = outPrimaries;
-    result.metadata.colorInfo.transfer = QuickView::TransferFunction::SRGB;
-    result.metadata.LoaderName = L"LibRaw";
-    result.metadata.IsRawFullDecode = true; // [Compare RAW] mark as full decode
-    result.metadata.FormatDetails = L"RAW Developed";
-    if (outPrimaries == QuickView::ColorPrimaries::AdobeRGB)
-      result.metadata.FormatDetails += L" (AdobeRGB)";
-    else if (outPrimaries == QuickView::ColorPrimaries::DisplayP3)
-      result.metadata.FormatDetails += L" (Display-P3)";
-    else if (outPrimaries == QuickView::ColorPrimaries::ProPhotoRGB)
-      result.metadata.FormatDetails += L" (ProPhoto)";
-    if (RawProcessor.imgdata.params.half_size)
-      result.metadata.FormatDetails += L" (Half)";
-    else
-      result.metadata.FormatDetails += L" (Full)";
-
-    result.metadata.Width = w;
-    result.metadata.Height = h;
-
-    hr = S_OK;
-  }
-
-  RawProcessor.dcraw_clear_mem(image);
-  return hr;
-}
-} // namespace RawCodec
-
-// NanoSVG namespace removed
-
-static inline float SanitizeFloatChannelForHdr(const float *ptr,
-                                                bool isAlpha) noexcept {
-  uint32_t bits = 0;
-  std::memcpy(&bits, ptr, sizeof(bits));
-  const uint32_t absBits = bits & 0x7FFFFFFFu;
-  if (isAlpha) {
-    if (absBits > 0x7F800000u)
-      return 1.0f;
-    if (absBits == 0x7F800000u)
-      return (bits & 0x80000000u) ? 0.0f : 1.0f;
-    return std::clamp(*ptr, 0.0f, 1.0f);
-  }
-  if (absBits > 0x7F800000u)
-    return 0.0f;
-  if (absBits == 0x7F800000u)
-    return (bits & 0x80000000u) ? -65504.0f : 65504.0f;
-  return std::clamp(*ptr, -65504.0f, 65504.0f);
-}
-
-static QuickView::ColorPrimaries MapExrChromaticities(
-    const TinyExrLoader::ExrChromaticities &chroma) {
-  if (!chroma.valid)
-    return QuickView::ColorPrimaries::SRGB;
-
-  auto matches = [&](float rx, float ry, float gx, float gy, float bx,
-                     float by) {
-    constexpr float kTol = 0.015f;
-    return std::abs(chroma.redX - rx) <= kTol &&
-           std::abs(chroma.redY - ry) <= kTol &&
-           std::abs(chroma.greenX - gx) <= kTol &&
-           std::abs(chroma.greenY - gy) <= kTol &&
-           std::abs(chroma.blueX - bx) <= kTol &&
-           std::abs(chroma.blueY - by) <= kTol;
-  };
-
-  if (matches(0.708f, 0.292f, 0.170f, 0.797f, 0.131f, 0.046f))
-    return QuickView::ColorPrimaries::Rec2020;
-  if (matches(0.680f, 0.320f, 0.265f, 0.690f, 0.150f, 0.060f))
-    return QuickView::ColorPrimaries::DisplayP3;
-  if (matches(0.7347f, 0.2653f, 0.0f, 1.0f, 0.0001f, -0.0770f))
-    return QuickView::ColorPrimaries::ACES;
-  if (matches(0.640f, 0.330f, 0.300f, 0.600f, 0.150f, 0.060f))
-    return QuickView::ColorPrimaries::SRGB;
-  return QuickView::ColorPrimaries::SRGB;
-}
-
-namespace TinyEXR {
-static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
-                    DecodeResult &result) {
-  int w = 0, h = 0;
-  std::vector<float> floatPixels;
-  TinyExrLoader::ExrChromaticities exrChroma;
-
-  if (!TinyExrLoader::LoadEXRFromMemory(data, size, &w, &h, floatPixels,
-                                        &exrChroma)) {
-    return E_FAIL;
-  }
-
-  if (w <= 0 || h <= 0 || floatPixels.empty())
-    return E_FAIL;
-
-  int outW = w;
-  int outH = h;
-  if (ctx.targetWidth > 0 || ctx.targetHeight > 0) {
-    const double tw = (ctx.targetWidth > 0)
-                          ? static_cast<double>(ctx.targetWidth)
-                          : static_cast<double>(w);
-    const double th = (ctx.targetHeight > 0)
-                          ? static_cast<double>(ctx.targetHeight)
-                          : static_cast<double>(h);
-    double scale =
-        (std::min)(tw / static_cast<double>(w), th / static_cast<double>(h));
-    if (scale > 1.0)
-      scale = 1.0;
-    if (scale > 0.0 && scale < 1.0) {
-      outW = (std::max)(1, static_cast<int>(w * scale + 0.5));
-      outH = (std::max)(1, static_cast<int>(h * scale + 0.5));
-    }
-  }
-
-  const int bytesPerPixel = 8;
-  int stride = CalculateSIMDAlignedStride(outW, bytesPerPixel);
-  size_t totalSize = (size_t)stride * outH;
-  uint8_t *pixels = ctx.allocator(totalSize);
-  if (!pixels)
-    return E_OUTOFMEMORY;
-
-  std::vector<int> srcXForOut(outW);
-  for (int ox = 0; ox < outW; ++ox) {
-    int sx = static_cast<int>((static_cast<int64_t>(ox) * w) / outW);
-    if (sx >= w)
-      sx = w - 1;
-    srcXForOut[ox] = sx;
-  }
-
-  std::vector<int> srcYToOut(h, -1);
-  for (int oy = 0; oy < outH; ++oy) {
-    int sy = static_cast<int>((static_cast<int64_t>(oy) * h) / outH);
-    if (sy >= h)
-      sy = h - 1;
-    srcYToOut[sy] = oy;
-  }
-
-#pragma omp parallel for schedule(dynamic, 16)
-  for (int oy = 0; oy < outH; ++oy) {
-    int sy = static_cast<int>((static_cast<int64_t>(oy) * h) / outH);
-    if (sy >= h)
-      sy = h - 1;
-
-    uint16_t *rowDst =
-        reinterpret_cast<uint16_t *>(pixels + (size_t)oy * stride);
-    const float *rowSrc = floatPixels.data() + (size_t)sy * w * 4;
-
-    for (int ox = 0; ox < outW; ++ox) {
-      int sx = srcXForOut[ox];
-      const float r = SanitizeFloatChannelForHdr(&rowSrc[sx * 4 + 0], false);
-      const float g = SanitizeFloatChannelForHdr(&rowSrc[sx * 4 + 1], false);
-      const float b = SanitizeFloatChannelForHdr(&rowSrc[sx * 4 + 2], false);
-      const float a = SanitizeFloatChannelForHdr(&rowSrc[sx * 4 + 3], true);
-      rowDst[ox * 4 + 0] = DirectX::PackedVector::XMConvertFloatToHalf(r);
-      rowDst[ox * 4 + 1] = DirectX::PackedVector::XMConvertFloatToHalf(g);
-      rowDst[ox * 4 + 2] = DirectX::PackedVector::XMConvertFloatToHalf(b);
-      rowDst[ox * 4 + 3] = DirectX::PackedVector::XMConvertFloatToHalf(a);
-    }
-  }
-
-  const QuickView::ColorPrimaries exrPrimaries =
-      MapExrChromaticities(exrChroma);
-
-  result.pixels = pixels;
-  result.width = outW;
-  result.height = outH;
-  result.stride = stride;
-  result.metadata.Width = w;
-  result.metadata.Height = h;
-  result.format = PixelFormat::R16G16B16A16_FLOAT;
-  result.success = true;
-  result.metadata.LoaderName = L"TinyEXR";
-  result.metadata.FormatDetails = L"TinyEXR";
-  result.metadata.Width = w;
-  result.metadata.Height = h;
-  result.metadata.colorInfo.dataSpace = QuickView::PixelDataSpace::SceneLinear;
-  result.metadata.colorInfo.transfer = QuickView::TransferFunction::Linear;
-  result.metadata.colorInfo.primaries = exrPrimaries;
-  result.metadata.colorInfo.nominalBitDepth = 16;
-  result.metadata.hdrMetadata.isValid = true;
-  result.metadata.hdrMetadata.isHdr = true;
-  result.metadata.hdrMetadata.isSceneLinear = true;
-  result.metadata.hdrMetadata.transfer = QuickView::TransferFunction::Linear;
-  result.metadata.hdrMetadata.primaries = exrPrimaries;
-  return S_OK;
-}
-} // namespace TinyEXR
-
-namespace PsdComposite {
-struct HeaderInfo {
-  uint16_t version = 0; // 1=PSD, 2=PSB
-  uint16_t channels = 0;
-  uint32_t width = 0;
-  uint32_t height = 0;
-  uint16_t depth = 0;       // 8/16/32 supported
-  uint16_t colorMode = 0;   // 1=Gray, 3=RGB supported
-  uint16_t compression = 0; // 0=Raw, 1=RLE
-  size_t imageResOffset = 0;
-  uint32_t imageResLen = 0;
-  size_t imageDataOffset = 0;
-};
-
-static inline uint16_t ReadBE16(const uint8_t *p) {
-  return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
-}
-
-static inline uint32_t ReadBE32(const uint8_t *p) {
-  return (static_cast<uint32_t>(p[0]) << 24) |
-         (static_cast<uint32_t>(p[1]) << 16) |
-         (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
-}
-
-static inline uint64_t ReadBE64(const uint8_t *p) {
-  return (static_cast<uint64_t>(p[0]) << 56) |
-         (static_cast<uint64_t>(p[1]) << 48) |
-         (static_cast<uint64_t>(p[2]) << 40) |
-         (static_cast<uint64_t>(p[3]) << 32) |
-         (static_cast<uint64_t>(p[4]) << 24) |
-         (static_cast<uint64_t>(p[5]) << 16) |
-         (static_cast<uint64_t>(p[6]) << 8) | static_cast<uint64_t>(p[7]);
-}
-
-static inline bool FitsRange(size_t offset, size_t need, size_t size) {
-  return offset <= size && need <= (size - offset);
-}
-
-static bool ParseHeader(const uint8_t *data, size_t size, HeaderInfo &out) {
-  if (!data || size < 26)
-    return false;
-  if (std::memcmp(data, "8BPS", 4) != 0)
-    return false;
-
-  out.version = ReadBE16(data + 4);
-  if (out.version != 1 && out.version != 2)
-    return false;
-
-  out.channels = ReadBE16(data + 12);
-  out.height = ReadBE32(data + 14);
-  out.width = ReadBE32(data + 18);
-  out.depth = ReadBE16(data + 22);
-  out.colorMode = ReadBE16(data + 24);
-
-  if (out.channels == 0 || out.width == 0 || out.height == 0)
-    return false;
-
-  size_t off = 26;
-
-  if (!FitsRange(off, 4, size))
-    return false;
-  const uint32_t colorModeLen = ReadBE32(data + off);
-  off += 4;
-  if (!FitsRange(off, colorModeLen, size))
-    return false;
-  off += static_cast<size_t>(colorModeLen);
-
-  if (!FitsRange(off, 4, size))
-    return false;
-  const uint32_t imageResLen = ReadBE32(data + off);
-  off += 4;
-  if (!FitsRange(off, imageResLen, size))
-    return false;
-  out.imageResOffset = off;
-  out.imageResLen = imageResLen;
-  off += static_cast<size_t>(imageResLen);
-
-  uint64_t layerMaskLen = 0;
-  if (out.version == 1) {
-    if (!FitsRange(off, 4, size))
-      return false;
-    layerMaskLen = ReadBE32(data + off);
-    off += 4;
-  } else {
-    if (!FitsRange(off, 8, size))
-      return false;
-    layerMaskLen = ReadBE64(data + off);
-    off += 8;
-  }
-
-  if (layerMaskLen > static_cast<uint64_t>(size - off))
-    return false;
-  off += static_cast<size_t>(layerMaskLen);
-
-  if (!FitsRange(off, 2, size))
-    return false;
-  out.compression = ReadBE16(data + off);
-  out.imageDataOffset = off;
-  return true;
-}
-
-
-
-static bool DecodePackBitsRow(const uint8_t *src, size_t srcSize, uint8_t *dst,
-                              size_t dstSize) {
-  size_t si = 0;
-  size_t di = 0;
-
-  while (si < srcSize && di < dstSize) {
-    const int8_t n = static_cast<int8_t>(src[si++]);
-    if (n >= 0) {
-      const size_t count = static_cast<size_t>(n) + 1;
-      if (count > srcSize - si || count > dstSize - di)
-        return false;
-      std::memcpy(dst + di, src + si, count);
-      si += count;
-      di += count;
-    } else if (n >= -127) {
-      if (si >= srcSize)
-        return false;
-      const uint8_t value = src[si++];
-      const size_t count = static_cast<size_t>(1 - n);
-      if (count > dstSize - di)
-        return false;
-      std::memset(dst + di, value, count);
-      di += count;
-    } else {
-      // n == -128: no-op
-    }
-  }
-
-  return di == dstSize;
-}
-
-static inline uint8_t Sample16To8Bit(const uint8_t *row, uint32_t srcX) {
-  const size_t offset = static_cast<size_t>(srcX) * 2;
-  uint32_t val = (static_cast<uint32_t>(row[offset]) << 8) | row[offset + 1];
-  if (val > 32768) val = 32768;
-  // Map [0, 32768] -> [0, 255] with rounding
-  return static_cast<uint8_t>((val * 255 + 16384) / 32768);
-}
-
-static void WriteChannelToBgraRow(uint8_t *dstRow,
-                                  const std::vector<uint32_t> &srcXForOut,
-                                  const uint8_t *srcRow, uint16_t depth,
-                                  uint16_t colorMode, uint16_t channelIndex) {
-  const size_t outW = srcXForOut.size();
-  if (colorMode == 3) {
-    if (depth == 16) {
-      if (channelIndex == 0) {
-        for (size_t ox = 0; ox < outW; ++ox) dstRow[ox * 4 + 2] = Sample16To8Bit(srcRow, srcXForOut[ox]);
-      } else if (channelIndex == 1) {
-        for (size_t ox = 0; ox < outW; ++ox) dstRow[ox * 4 + 1] = Sample16To8Bit(srcRow, srcXForOut[ox]);
-      } else if (channelIndex == 2) {
-        for (size_t ox = 0; ox < outW; ++ox) dstRow[ox * 4 + 0] = Sample16To8Bit(srcRow, srcXForOut[ox]);
-      } else if (channelIndex == 3) {
-        for (size_t ox = 0; ox < outW; ++ox) dstRow[ox * 4 + 3] = Sample16To8Bit(srcRow, srcXForOut[ox]);
-      }
-    } else {
-      if (channelIndex == 0) {
-        for (size_t ox = 0; ox < outW; ++ox) dstRow[ox * 4 + 2] = srcRow[srcXForOut[ox]];
-      } else if (channelIndex == 1) {
-        for (size_t ox = 0; ox < outW; ++ox) dstRow[ox * 4 + 1] = srcRow[srcXForOut[ox]];
-      } else if (channelIndex == 2) {
-        for (size_t ox = 0; ox < outW; ++ox) dstRow[ox * 4 + 0] = srcRow[srcXForOut[ox]];
-      } else if (channelIndex == 3) {
-        for (size_t ox = 0; ox < outW; ++ox) dstRow[ox * 4 + 3] = srcRow[srcXForOut[ox]];
-      }
-    }
-  } else if (colorMode == 1) {
-    if (depth == 16) {
-      if (channelIndex == 0) {
-        for (size_t ox = 0; ox < outW; ++ox) {
-          uint8_t v = Sample16To8Bit(srcRow, srcXForOut[ox]);
-          dstRow[ox * 4 + 0] = v;
-          dstRow[ox * 4 + 1] = v;
-          dstRow[ox * 4 + 2] = v;
-        }
-      } else if (channelIndex == 1) {
-        for (size_t ox = 0; ox < outW; ++ox) dstRow[ox * 4 + 3] = Sample16To8Bit(srcRow, srcXForOut[ox]);
-      }
-    } else {
-      if (channelIndex == 0) {
-        for (size_t ox = 0; ox < outW; ++ox) {
-          uint8_t v = srcRow[srcXForOut[ox]];
-          dstRow[ox * 4 + 0] = v;
-          dstRow[ox * 4 + 1] = v;
-          dstRow[ox * 4 + 2] = v;
-        }
-      } else if (channelIndex == 1) {
-        for (size_t ox = 0; ox < outW; ++ox) dstRow[ox * 4 + 3] = srcRow[srcXForOut[ox]];
-      }
-    }
-  }
-}
-
-template <typename Vec>
-static bool ExtractPsdIccProfile(const uint8_t *data, size_t size,
-                                 const HeaderInfo &header,
-                                 Vec &outIcc) {
-  outIcc.clear();
-  if (!data || header.imageResLen == 0 ||
-      !FitsRange(header.imageResOffset, header.imageResLen, size)) {
-    return false;
-  }
-
-  size_t r = header.imageResOffset;
-  const size_t end = header.imageResOffset + static_cast<size_t>(header.imageResLen);
-  while (r + 12u <= end) {
-    if (std::memcmp(data + r, "8BIM", 4) != 0)
-      break;
-    const uint16_t resId = ReadBE16(data + r + 4);
-    const uint8_t nameLen = data[r + 6];
-    const size_t paddedNameLen = 1u + static_cast<size_t>(nameLen);
-    const size_t nameFieldBytes = (paddedNameLen + 1u) & ~size_t{1u};
-    r += 6u;
-    if (nameFieldBytes > end - r)
-      break;
-    r += nameFieldBytes;
-    if (4u > end - r)
-      break;
-    const uint32_t dataLen = ReadBE32(data + r);
-    r += 4u;
-    if (static_cast<size_t>(dataLen) > end - r)
-      break;
-    if (resId == 0x040Fu && dataLen > 0) {
-      outIcc.assign(data + r, data + r + dataLen);
-      return true;
-    }
-    const size_t paddedDataLen =
-        (static_cast<size_t>(dataLen) + 1u) & ~size_t{1u};
-    if (paddedDataLen > end - r)
-      break;
-    r += paddedDataLen;
-  }
-  return false;
-}
-
-static void WriteChannelToFloatRow(float *dstRow,
-                                   const std::vector<uint32_t> &srcXForOut,
-                                   const uint8_t *srcRow, uint16_t colorMode,
-                                   uint16_t channelIndex) {
-  const size_t outW = srcXForOut.size();
-  auto readSanitized = [&](uint32_t srcX, bool isAlpha) -> float {
-    const uint32_t bits =
-        ReadBE32(srcRow + static_cast<size_t>(srcX) * 4u);
-    float val = 0.0f;
-    std::memcpy(&val, &bits, sizeof(val));
-    return SanitizeFloatChannelForHdr(&val, isAlpha);
-  };
-
-  if (colorMode == 3) {
-    if (channelIndex < 3) {
-      for (size_t ox = 0; ox < outW; ++ox) {
-        dstRow[ox * 4u + channelIndex] = readSanitized(srcXForOut[ox], false);
-      }
-    } else if (channelIndex == 3) {
-      for (size_t ox = 0; ox < outW; ++ox) {
-        dstRow[ox * 4u + 3u] = readSanitized(srcXForOut[ox], true);
-      }
-    }
-  } else if (colorMode == 1) {
-    if (channelIndex == 0) {
-      for (size_t ox = 0; ox < outW; ++ox) {
-        const float v = readSanitized(srcXForOut[ox], false);
-        dstRow[ox * 4u + 0u] = v;
-        dstRow[ox * 4u + 1u] = v;
-        dstRow[ox * 4u + 2u] = v;
-      }
-    } else if (channelIndex == 1) {
-      for (size_t ox = 0; ox < outW; ++ox) {
-        dstRow[ox * 4u + 3u] = readSanitized(srcXForOut[ox], true);
-      }
-    }
-  }
-}
-
-static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
-                    DecodeResult &result) {
-  HeaderInfo header;
-  if (!ParseHeader(data, size, header))
-    return E_FAIL;
-
-  const bool supportedColorMode =
-      (header.colorMode == 3 || header.colorMode == 1);
-  const bool supportedDepth =
-      (header.depth == 8 || header.depth == 16 || header.depth == 32);
-  const bool supportedCompression =
-      (header.compression == 0 || header.compression == 1);
-  if (!supportedColorMode || !supportedDepth || !supportedCompression)
-    return E_NOTIMPL;
-
-  if (header.width == 0 || header.height == 0 ||
-      header.width > 300000u || header.height > 300000u)
-    return E_FAIL;
-
-  if (header.colorMode == 3 && header.channels < 3)
-    return E_FAIL;
-  if (header.colorMode == 1 && header.channels < 1)
-    return E_FAIL;
-
-  uint32_t outW = header.width;
-  uint32_t outH = header.height;
-  if (ctx.targetWidth > 0 || ctx.targetHeight > 0) {
-    const double tw = (ctx.targetWidth > 0)
-                          ? static_cast<double>(ctx.targetWidth)
-                          : static_cast<double>(header.width);
-    const double th = (ctx.targetHeight > 0)
-                          ? static_cast<double>(ctx.targetHeight)
-                          : static_cast<double>(header.height);
-    double scale = (std::min)(tw / static_cast<double>(header.width),
-                              th / static_cast<double>(header.height));
-    if (scale > 1.0)
-      scale = 1.0;
-    if (scale > 0.0 && scale < 1.0) {
-      outW = (std::max)(1u, static_cast<uint32_t>(header.width * scale + 0.5));
-      outH = (std::max)(1u, static_cast<uint32_t>(header.height * scale + 0.5));
-    }
-  }
-
-  const bool isFloat32 = (header.depth == 32);
-  const int bpp = isFloat32 ? 16 : 4;
-  const int stride = CalculateSIMDAlignedStride(static_cast<int>(outW), bpp);
-  if (stride <= 0)
-    return E_FAIL;
-
-  const size_t totalSize =
-      static_cast<size_t>(stride) * static_cast<size_t>(outH);
-  uint8_t *pixels = ctx.allocator(totalSize);
-  if (!pixels)
-    return E_OUTOFMEMORY;
-
-  struct PixelBufferGuard {
-    uint8_t *ptr = nullptr;
-    const DecodeContext &ctx;
-    bool dismissed = false;
-    ~PixelBufferGuard() {
-      if (!dismissed && ptr && ctx.freeFunc) {
-        ctx.freeFunc(ptr);
-      }
-    }
-  } pixelGuard{pixels, ctx, false};
-
-  std::memset(pixels, 0, totalSize);
-  if (isFloat32) {
-    for (uint32_t y = 0; y < outH; ++y) {
-      float *row = reinterpret_cast<float *>(pixels + static_cast<size_t>(y) * stride);
-      for (uint32_t x = 0; x < outW; ++x) {
-        row[static_cast<size_t>(x) * 4u + 3u] = 1.0f;
-      }
-    }
-  } else {
-    for (uint32_t y = 0; y < outH; ++y) {
-      uint8_t *row = pixels + static_cast<size_t>(y) * stride;
-      for (uint32_t x = 0; x < outW; ++x) {
-        row[static_cast<size_t>(x) * 4u + 3u] = 255;
-      }
-    }
-  }
-
-  std::vector<uint32_t> srcXForOut(outW);
-  for (uint32_t ox = 0; ox < outW; ++ox) {
-    uint32_t sx = static_cast<uint32_t>(
-        (static_cast<uint64_t>(ox) * header.width) / outW);
-    if (sx >= header.width)
-      sx = header.width - 1;
-    srcXForOut[ox] = sx;
-  }
-
-  std::vector<int32_t> srcYToOut(header.height, -1);
-  for (uint32_t oy = 0; oy < outH; ++oy) {
-    uint32_t sy = static_cast<uint32_t>(
-        (static_cast<uint64_t>(oy) * header.height) / outH);
-    if (sy >= header.height)
-      sy = header.height - 1;
-    srcYToOut[sy] = static_cast<int32_t>(oy);
-  }
-
-  const size_t bytesPerChannelSample =
-      isFloat32 ? 4u : ((header.depth == 16) ? 2u : 1u);
-  const size_t rowBytes =
-      static_cast<size_t>(header.width) * bytesPerChannelSample;
-  const size_t compressionOffset = header.imageDataOffset + 2;
-
-  const auto isRelevantChannel = [&](uint16_t c) -> bool {
-    if (header.colorMode == 3)
-      return c < 4; // Always decode alpha to inspect its transparency details at runtime
-    if (header.colorMode == 1)
-      return c < 2;
-    return false;
-  };
-
-  if (header.compression == 0) {
-    if (!FitsRange(compressionOffset, 0, size))
-      return E_FAIL;
-    const uint8_t *ptr = data + compressionOffset;
-    const uint8_t *end = data + size;
-
-    for (uint16_t c = 0; c < header.channels; ++c) {
-      for (uint32_t sy = 0; sy < header.height; ++sy) {
-        if (ctx.checkCancel && (sy % 128 == 0) && ctx.checkCancel())
-          return E_ABORT;
-        if (ptr > end || rowBytes > static_cast<size_t>(end - ptr))
-          return E_FAIL;
-
-        const int32_t oy = srcYToOut[sy];
-        if (oy >= 0 && isRelevantChannel(c)) {
-          uint8_t *dstRow = pixels + static_cast<size_t>(oy) * stride;
-          if (isFloat32) {
-            WriteChannelToFloatRow(reinterpret_cast<float *>(dstRow),
-                                   srcXForOut, ptr, header.colorMode, c);
-          } else {
-            WriteChannelToBgraRow(dstRow, srcXForOut, ptr, header.depth,
-                                  header.colorMode, c);
-          }
-        }
-        ptr += rowBytes;
-      }
-    }
-  } else {
-    const uint64_t numRows = static_cast<uint64_t>(header.channels) *
-                             static_cast<uint64_t>(header.height);
-    const size_t rleLenField = (header.version == 2) ? 4u : 2u;
-    if (numRows > (std::numeric_limits<size_t>::max() / rleLenField))
-      return E_FAIL;
-    const size_t rleTableBytes = static_cast<size_t>(numRows) * rleLenField;
-    if (!FitsRange(compressionOffset, rleTableBytes, size))
-      return E_FAIL;
-
-    const uint8_t *rleLenTable = data + compressionOffset;
-    const uint8_t *compPtr = rleLenTable + rleTableBytes;
-    const uint8_t *end = data + size;
-    std::vector<uint8_t> decodedRow(rowBytes);
-
-    for (uint16_t c = 0; c < header.channels; ++c) {
-      for (uint32_t sy = 0; sy < header.height; ++sy) {
-        if (ctx.checkCancel && (sy % 128 == 0) && ctx.checkCancel())
-          return E_ABORT;
-
-        const uint64_t idx = static_cast<uint64_t>(c) * header.height + sy;
-        const uint8_t *lenPtr =
-            rleLenTable + static_cast<size_t>(idx) * rleLenField;
-        const uint32_t packedLen =
-            (rleLenField == 2) ? ReadBE16(lenPtr) : ReadBE32(lenPtr);
-
-        if (compPtr > end || static_cast<size_t>(packedLen) > static_cast<size_t>(end - compPtr))
-          return E_FAIL;
-
-        const int32_t oy = srcYToOut[sy];
-        if (oy >= 0 && isRelevantChannel(c)) {
-          if (!DecodePackBitsRow(compPtr, packedLen, decodedRow.data(),
-                                 rowBytes))
-            return E_FAIL;
-          uint8_t *dstRow = pixels + static_cast<size_t>(oy) * stride;
-          if (isFloat32) {
-            WriteChannelToFloatRow(reinterpret_cast<float *>(dstRow),
-                                   srcXForOut, decodedRow.data(),
-                                   header.colorMode, c);
-          } else {
-            WriteChannelToBgraRow(dstRow, srcXForOut, decodedRow.data(),
-                                  header.depth, header.colorMode, c);
-          }
-        }
-
-        compPtr += packedLen;
-      }
-    }
-  }
-
-  // Evaluate true transparency using zero-alpha RGB check heuristic for 8/16->8-bit BGRA
-  if (!isFloat32 && header.channels >= (header.colorMode == 3 ? 4u : 2u)) {
-    size_t zeroAlphaCount = 0;
-    size_t zeroAlphaButNotEmptyCount = 0;
-    const bool isRgb = (header.colorMode == 3);
-
-    for (uint32_t y = 0; y < outH; ++y) {
-      uint8_t *row = pixels + static_cast<size_t>(y) * stride;
-      for (uint32_t x = 0; x < outW; ++x) {
-        uint8_t a = row[x * 4 + 3];
-        if (a == 0) {
-          zeroAlphaCount++;
-          if (isRgb) {
-            if (row[x * 4 + 2] != 255 || row[x * 4 + 1] != 255 ||
-                row[x * 4 + 0] != 255) {
-              zeroAlphaButNotEmptyCount++;
-            }
-          } else {
-            if (row[x * 4 + 0] != 255) {
-              zeroAlphaButNotEmptyCount++;
-            }
-          }
-        }
-      }
-    }
-
-    bool hasTransparency = false;
-    if (zeroAlphaCount > 0) {
-      const size_t maxLeak =
-          (std::max)(static_cast<size_t>(50), zeroAlphaCount / 50);
-      if (zeroAlphaButNotEmptyCount <= maxLeak) {
-        hasTransparency = true;
-      }
-    }
-
-    if (!hasTransparency) {
-#pragma omp parallel for schedule(dynamic, 64)
-      for (int y = 0; y < static_cast<int>(outH); ++y) {
-        uint8_t *row = pixels + static_cast<size_t>(y) * stride;
-        for (uint32_t x = 0; x < outW; ++x) {
-          row[x * 4 + 3] = 255;
-        }
-      }
-    } else {
-      // In-place premultiply straight RGB by Alpha because Direct2D renders
-      // BGRA8888 in D2D1_ALPHA_MODE_PREMULTIPLIED mode.
-      ImageLoaderSimd::PremultiplyAlpha(pixels, outW, outH, stride);
-    }
-  } else if (isFloat32 && header.channels >= (header.colorMode == 3 ? 4u : 2u)) {
-    // Evaluate true transparency for 32-bit float PSDs so opaque HDR images with
-    // an extra selection/alpha channel (initialized to 0.0f) remain visible.
-    size_t zeroAlphaCount = 0;
-    size_t zeroAlphaButNotEmptyCount = 0;
-    const bool isRgb = (header.colorMode == 3);
-
-    for (uint32_t y = 0; y < outH; ++y) {
-      const float *row = reinterpret_cast<const float *>(pixels + static_cast<size_t>(y) * stride);
-      for (uint32_t x = 0; x < outW; ++x) {
-        const float a = row[static_cast<size_t>(x) * 4u + 3u];
-        if (a <= 1e-5f) {
-          zeroAlphaCount++;
-          const float r = row[static_cast<size_t>(x) * 4u + 0u];
-          const float g = row[static_cast<size_t>(x) * 4u + 1u];
-          const float b = row[static_cast<size_t>(x) * 4u + 2u];
-          if (isRgb) {
-            const bool isBlack = (std::fabs(r) <= 1e-5f && std::fabs(g) <= 1e-5f && std::fabs(b) <= 1e-5f);
-            const bool isWhite = (std::fabs(r - 1.0f) <= 1e-5f && std::fabs(g - 1.0f) <= 1e-5f && std::fabs(b - 1.0f) <= 1e-5f);
-            if (!isBlack && !isWhite) {
-              zeroAlphaButNotEmptyCount++;
-            }
-          } else {
-            const bool isBlack = (std::fabs(r) <= 1e-5f);
-            const bool isWhite = (std::fabs(r - 1.0f) <= 1e-5f);
-            if (!isBlack && !isWhite) {
-              zeroAlphaButNotEmptyCount++;
-            }
-          }
-        }
-      }
-    }
-
-    bool hasTransparency = false;
-    if (zeroAlphaCount > 0) {
-      const size_t maxLeak =
-          (std::max)(static_cast<size_t>(50), zeroAlphaCount / 50);
-      if (zeroAlphaButNotEmptyCount <= maxLeak) {
-        hasTransparency = true;
-      }
-    }
-
-    if (!hasTransparency) {
-#pragma omp parallel for schedule(dynamic, 64)
-      for (int y = 0; y < static_cast<int>(outH); ++y) {
-        float *row = reinterpret_cast<float *>(pixels + static_cast<size_t>(y) * stride);
-        for (uint32_t x = 0; x < outW; ++x) {
-          row[static_cast<size_t>(x) * 4u + 3u] = 1.0f;
-        }
-      }
-    }
-  }
-
-  pixelGuard.dismissed = true;
-  result.pixels = pixels;
-  result.width = static_cast<int>(outW);
-  result.height = static_cast<int>(outH);
-  result.stride = stride;
-  result.format =
-      isFloat32 ? PixelFormat::R32G32B32A32_FLOAT : PixelFormat::BGRA8888;
-  result.success = true;
-  result.metadata.Format = (header.version == 2) ? L"PSB" : L"PSD";
-  result.metadata.LoaderName =
-      (header.version == 2) ? L"PSB Composite" : L"PSD Composite";
-  result.metadata.Width = header.width;
-  result.metadata.Height = header.height;
-
-  std::wstring details =
-      (header.version == 2) ? L"PSB v2 Composite" : L"PSD Composite";
-  details += (header.compression == 0) ? L" Raw" : L" RLE";
-  if (header.depth == 16)
-    details += L" 16bpc";
-  else if (header.depth == 32)
-    details += L" 32bpc";
-  if (outW != header.width || outH != header.height)
-    details += L" [Scaled]";
-  result.metadata.FormatDetails = details;
-  result.metadata.colorInfo.nominalBitDepth = static_cast<uint8_t>(
-      (std::min)(header.depth, static_cast<uint16_t>(255)));
-
-  if (ExtractPsdIccProfile(data, size, header, result.metadata.iccProfileData) &&
-      !result.metadata.iccProfileData.empty()) {
-    result.metadata.HasEmbeddedColorProfile = true;
-    result.metadata.colorInfo.hasEmbeddedIcc = true;
-    std::wstring parsedName;
-    ApplyJpegIccColorMetadata(result.metadata.iccProfileData.data(),
-                              result.metadata.iccProfileData.size(),
-                              result.metadata.colorInfo,
-                              result.metadata.hdrMetadata, &parsedName);
-    if (!parsedName.empty()) {
-      result.metadata.ColorSpace = parsedName;
-    }
-  } else {
-    result.metadata.HasEmbeddedColorProfile = false;
-  }
-
-  if (isFloat32) {
-    result.metadata.colorInfo.dataSpace = QuickView::PixelDataSpace::SceneLinear;
-    result.metadata.colorInfo.transfer = QuickView::TransferFunction::Linear;
-    if (result.metadata.colorInfo.primaries == QuickView::ColorPrimaries::Unknown) {
-      result.metadata.colorInfo.primaries = QuickView::ColorPrimaries::SRGB;
-    }
-    result.metadata.hdrMetadata.isValid = true;
-    result.metadata.hdrMetadata.isHdr = true;
-    result.metadata.hdrMetadata.isSceneLinear = true;
-    result.metadata.hdrMetadata.transfer = QuickView::TransferFunction::Linear;
-    result.metadata.hdrMetadata.primaries = result.metadata.colorInfo.primaries;
-  } else {
-    if (result.metadata.colorInfo.dataSpace !=
-        QuickView::PixelDataSpace::EncodedHdr) {
-      result.metadata.colorInfo.dataSpace =
-          QuickView::PixelDataSpace::EncodedSdr;
-    }
-    if (result.metadata.colorInfo.transfer ==
-        QuickView::TransferFunction::Unknown) {
-      result.metadata.colorInfo.transfer = QuickView::TransferFunction::SRGB;
-    }
-    result.metadata.hdrMetadata.isHdr =
-        (result.metadata.colorInfo.dataSpace ==
-         QuickView::PixelDataSpace::EncodedHdr);
-    result.metadata.hdrMetadata.isSceneLinear = false;
-    result.metadata.hdrMetadata.transfer = result.metadata.colorInfo.transfer;
-    result.metadata.hdrMetadata.primaries = result.metadata.colorInfo.primaries;
-  }
-  return S_OK;
-}
-} // namespace PsdComposite
-
-namespace Stb {
-static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
-                    DecodeResult &result) {
-  int w = 0, h = 0, c = 0;
-  std::pmr::vector<uint8_t> out(std::pmr::get_default_resource());
-  // STB uses malloc, we use pmr wrapper
-  if (StbLoader::LoadImageFromMemory(data, size, &w, &h, &c, out, false)) {
-    // Check if RGB or RGBA? StbLoader wrapper usually forces RGBA (4 channels)
-    // if possible or returns raw? Verify StbLoader implementation? It says
-    // "LoadImage" - usually wrapping stbi_load_from_memory forcing 4
-    // components? Assuming RGBA output from StbLoader wrapper.
-
-    int stride = CalculateSIMDAlignedStride(w, 4);
-    size_t totalSize = (size_t)stride * h;
-    uint8_t *pixels = ctx.allocator(totalSize);
-    if (!pixels)
-      return E_OUTOFMEMORY;
-
-    // [v9.9] Copy and Convert RGBA to BGRA with OpenMP parallelization
-    uint8_t *src = out.data();
-
-#pragma omp parallel for schedule(dynamic, 32)
-    for (int y = 0; y < h; y++) {
-      uint32_t *rowDst = (uint32_t *)(pixels + (size_t)y * stride);
-      uint8_t *rowSrc = src + (size_t)y * w * 4; // Assuming 4 channels packed
-
-      for (int x = 0; x < w; x++) {
-        uint8_t r = rowSrc[x * 4 + 0]; // R
-        uint8_t g = rowSrc[x * 4 + 1]; // G
-        uint8_t b = rowSrc[x * 4 + 2]; // B
-        uint8_t a = rowSrc[x * 4 + 3]; // A
-
-        // BGRA Output
-        rowDst[x] =
-            ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
-      }
-    }
-
-    // In-place premultiply straight BGRA by Alpha for Direct2D
-    if (c == 4) {
-      ImageLoaderSimd::PremultiplyAlpha(pixels, w, h, stride);
-    }
-
-    result.pixels = pixels;
-    result.width = w;
-    result.height = h;
-    result.stride = stride;
-    result.format = PixelFormat::BGRA8888;
-    result.success = true;
-    result.metadata.LoaderName = L"StbImage";
-    result.metadata.FormatDetails = L"StbImage";
-    result.metadata.Width = w;
-    result.metadata.Height = h;
-    return S_OK;
-  }
-  return E_FAIL;
-}
-
-static HRESULT LoadHdr(const uint8_t *data, size_t size,
-                       const DecodeContext &ctx, DecodeResult &result) {
-  int w = 0, h = 0, c = 0;
-  std::pmr::vector<uint8_t> out(std::pmr::get_default_resource());
-  if (!StbLoader::LoadImageFromMemory(data, size, &w, &h, &c, out, true)) {
-    return E_FAIL;
-  }
-
-  const int bytesPerPixel = 16;
-  const int stride = CalculateSIMDAlignedStride(w, bytesPerPixel);
-  const size_t totalSize = static_cast<size_t>(stride) * h;
-  uint8_t *pixels = ctx.allocator(totalSize);
-  if (!pixels)
-    return E_OUTOFMEMORY;
-
-  for (int y = 0; y < h; ++y) {
-    float *dstRow =
-        reinterpret_cast<float *>(pixels + static_cast<size_t>(y) * stride);
-    const float *srcRow = reinterpret_cast<const float *>(
-        out.data() + static_cast<size_t>(y) * w * bytesPerPixel);
-    memcpy(dstRow, srcRow, static_cast<size_t>(w) * bytesPerPixel);
-  }
-
-  result.pixels = pixels;
-  result.width = w;
-  result.height = h;
-  result.stride = stride;
-  result.format = PixelFormat::R32G32B32A32_FLOAT;
-  result.success = true;
-  result.metadata.LoaderName = L"StbImage (HDR)";
-  result.metadata.FormatDetails = L"Radiance HDR Float";
-  result.metadata.Width = w;
-  result.metadata.Height = h;
-  result.metadata.colorInfo.dataSpace = QuickView::PixelDataSpace::SceneLinear;
-  result.metadata.colorInfo.transfer = QuickView::TransferFunction::Linear;
-  result.metadata.colorInfo.primaries = QuickView::ColorPrimaries::SRGB;
-  result.metadata.colorInfo.nominalBitDepth = 32;
-  result.metadata.hdrMetadata.isValid = true;
-  result.metadata.hdrMetadata.isHdr = true;
-  result.metadata.hdrMetadata.isSceneLinear = true;
-  result.metadata.hdrMetadata.transfer = QuickView::TransferFunction::Linear;
-  return S_OK;
-}
-} // namespace Stb
 
 } // namespace Codec
 
@@ -12255,66 +9864,6 @@ HRESULT CImageLoader::LoadImageUnifiedInternal(LPCWSTR filePath,
   result.metadata.Format = fmt;
 
   // 3. Dispatch
-
-  // --- Stream/File Based Codecs ---
-  // [v9.1 Fix] Accept both "Raw" and "RAW" (case insensitive)
-  if (fmt == L"Raw" || fmt == L"RAW" || fmt == L"Unknown" || fmt == L"DDS") {
-    if (fmt == L"Raw" || fmt == L"RAW") {
-      HRESULT hr = RawCodec::Load(actualFilePath, effCtx, result);
-      if (SUCCEEDED(hr)) {
-        result.metadata.LoaderName = L"LibRaw (Unified)";
-        return S_OK;
-      }
-    }
-    // If Unknown or DDS, falls through to WIC/Fallback (E_NOTIMPL -> WIC).
-  }
-
-  if (IsMetafileFormat(fmt)) {
-    auto fileMap =
-        hasValidMmf ? effCtx.sourceMmf : std::make_shared<QuickView::MappedFile>(actualFilePath);
-    if (!fileMap->IsValid() || !fileMap->data() || fileMap->size() == 0)
-      return E_FAIL;
-    return DecodeMetafileBuffer(fileMap->data(), fileMap->size(), fmt, effCtx,
-                                result);
-  }
-
-  if (fmt == L"PDF") {
-    QuickView::PdfDecoder::PdfPageInfo pdfInfo{};
-    QuickView::RawImageFrame pdfFrame;
-    const uint32_t pageReq = (effCtx.pageIndex == 0xFFFFu) ? 0u : effCtx.pageIndex;
-    HRESULT hrPdf = QuickView::PdfDecoder::RenderPage(
-        actualFilePath, pageReq,
-        QuickView::PdfDecoder::GetDefaultBaseLongEdge(), pdfFrame, &pdfInfo);
-    if (FAILED(hrPdf) || !pdfFrame.pixels) {
-      return FAILED(hrPdf) ? hrPdf : E_FAIL;
-    }
-    const size_t totalBytes = static_cast<size_t>(pdfFrame.stride) * pdfFrame.height;
-    uint8_t* dst = effCtx.allocator
-        ? effCtx.allocator(totalBytes)
-        : static_cast<uint8_t*>(_aligned_malloc(totalBytes, 64));
-    if (!dst) return E_OUTOFMEMORY;
-    std::memcpy(dst, pdfFrame.pixels, totalBytes);
-    result.pixels = dst;
-    result.width = pdfFrame.width;
-    result.height = pdfFrame.height;
-    result.stride = pdfFrame.stride;
-    result.format = pdfFrame.format;
-    result.success = true;
-    result.metadata.Format = L"PDF";
-    result.metadata.PageCount = pdfInfo.pageCount > 0 ? pdfInfo.pageCount : 1u;
-    result.metadata.CurrentPage = (pageReq < result.metadata.PageCount) ? pageReq : 0u;
-    result.metadata.LoaderName = L"Windows.Data.Pdf";
-    result.metadata.Width = static_cast<UINT>(result.width);
-    result.metadata.Height = static_cast<UINT>(result.height);
-    wchar_t detailBuf[96]{};
-    swprintf_s(detailBuf, L"PDF %u pages (%.0fx%.0f pt)",
-               result.metadata.PageCount,
-               pdfInfo.pageWidthDip * 72.0f / 96.0f,
-               pdfInfo.pageHeightDip * 72.0f / 96.0f);
-    result.metadata.FormatDetails = detailBuf;
-    result.metadata.colorInfo = pdfFrame.colorInfo;
-    return S_OK;
-  }
 
   // --- Buffer Based Codecs ---
   // [v6.7] Expanded: Include ALL integrated specialized formats
@@ -12801,38 +10350,6 @@ HRESULT CImageLoader::GetImageInfoFastFromMemory(const uint8_t *data, size_t siz
   pInfo->fileSize = size;
 
   // 3. Detect format and parse header
-
-  {
-    const uint8_t *mfData = data;
-    size_t mfSize = size;
-    std::vector<uint8_t> inflated;
-    auto mf = QuickView::Metafile::Detect(mfData, mfSize);
-    if (mf == QuickView::Metafile::Kind::None && size >= 2 && data[0] == 0x1F &&
-        data[1] == 0x8B && InflateGzip(data, size, inflated, false) &&
-        !inflated.empty()) {
-      mfData = inflated.data();
-      mfSize = inflated.size();
-      mf = QuickView::Metafile::Detect(mfData, mfSize);
-    }
-    if (mf != QuickView::Metafile::Kind::None) {
-      pInfo->format = QuickView::Metafile::KindName(mf);
-      int dpiX = 96, dpiY = 96;
-      if (HDC screen = GetDC(nullptr)) {
-        dpiX = GetDeviceCaps(screen, LOGPIXELSX);
-        dpiY = GetDeviceCaps(screen, LOGPIXELSY);
-        ReleaseDC(nullptr, screen);
-      }
-      auto logical = QuickView::Metafile::MeasureHeader(mfData, mfSize, dpiX, dpiY);
-      if (logical.valid) {
-        pInfo->width = logical.width;
-        pInfo->height = logical.height;
-      }
-      pInfo->channels = 3;
-      pInfo->bitDepth = 8;
-      pInfo->hasAlpha = false;
-      return S_OK;
-    }
-  }
 
   // --- JPEG: Iterative Header Parsing (Streaming) ---
   if (size >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) {
@@ -13374,19 +10891,6 @@ HRESULT CImageLoader::GetImageInfoFastFromMemory(const uint8_t *data, size_t siz
 
   // --- [v9.9] EXR Dimension Extraction (Fast Header Parse) ---
   // EXR magic: 0x76 0x2F 0x31 0x01
-  if (size >= 8 && data[0] == 0x76 && data[1] == 0x2F && data[2] == 0x31 &&
-      data[3] == 0x01) {
-    pInfo->format = L"EXR";
-    int w = 0, h = 0;
-    if (TinyExrLoader::GetEXRDimensionsFromMemory(data, size, &w, &h)) {
-      pInfo->width = w;
-      pInfo->height = h;
-      pInfo->bitDepth = 16; // EXR typically uses float16/32
-      return S_OK;
-    }
-    // If header parse fails, return with format set but dimensions unknown
-    return S_OK; // Will use 0x0, dispatch will treat as "Large"
-  }
 
   // --- [Module B] SVG Detection & Dimensions ---
   auto TryParseSvgLength = [](const std::string &raw, float &out) -> bool {
@@ -13684,117 +11188,7 @@ HRESULT CImageLoader::LoadWbmpWuffs(LPCWSTR filePath, IWICBitmap **ppBitmap,
                                    pixelData.data(), ppBitmap);
 }
 
-// ----------------------------------------------------------------------------
-// Stb Image Decoder (PSD, HDR, PIC, PNM)
-// ----------------------------------------------------------------------------
-HRESULT CImageLoader::LoadStbImage(LPCWSTR filePath, IWICBitmap **ppBitmap,
-                                   bool floatFormat, ImageMetadata *pMetadata) {
-  // Read file to memory first (Solves Windows Unicode Path issues reliably)
-  std::pmr::vector<uint8_t> buf(std::pmr::get_default_resource());
-  if (!ReadFileToPMR(filePath, buf, {}))
-    return E_FAIL;
 
-  int width = 0, height = 0, channels = 0;
-  std::pmr::vector<uint8_t> pixelData(std::pmr::get_default_resource());
-
-  // Use Memory Loader
-  if (!StbLoader::LoadImageFromMemory(buf.data(), buf.size(), &width, &height,
-                                      &channels, pixelData, floatFormat)) {
-    return E_FAIL;
-  }
-
-  if (pMetadata) {
-    if (floatFormat) {
-      pMetadata->colorInfo.dataSpace = QuickView::PixelDataSpace::SceneLinear;
-      pMetadata->colorInfo.transfer = QuickView::TransferFunction::Linear;
-      pMetadata->colorInfo.primaries = QuickView::ColorPrimaries::SRGB;
-      pMetadata->colorInfo.nominalBitDepth = 16;
-    } else {
-      pMetadata->colorInfo.dataSpace = QuickView::PixelDataSpace::EncodedSdr;
-      pMetadata->colorInfo.transfer = QuickView::TransferFunction::SRGB;
-      pMetadata->colorInfo.primaries = QuickView::ColorPrimaries::SRGB;
-      pMetadata->colorInfo.nominalBitDepth = 8;
-    }
-
-    if (floatFormat) {
-      pMetadata->hdrMetadata.isValid = true;
-      pMetadata->hdrMetadata.isHdr = true;
-      pMetadata->hdrMetadata.isSceneLinear = true;
-      pMetadata->hdrMetadata.transfer = QuickView::TransferFunction::Linear;
-    }
-  }
-
-  if (floatFormat) {
-    // HDR: Create float bitmap (128bpp RGBA Float)
-    size_t stride = width * 4 * sizeof(float);
-    return CreateWICBitmapFromMemory(
-        width, height, GUID_WICPixelFormat128bppRGBAFloat, (UINT)stride,
-        (UINT)pixelData.size(), (BYTE *)pixelData.data(), ppBitmap);
-  } else {
-    // Standard 8-bit RGBA
-    // WIC prefers BGRA for 32bpp
-    // Swap R and B
-    uint8_t *p = pixelData.data();
-    size_t pixelCount = (size_t)width * height;
-    for (size_t i = 0; i < pixelCount; i++) {
-      std::swap(p[i * 4], p[i * 4 + 2]); // Swap R and B
-    }
-
-    size_t stride = width * 4;
-    return CreateWICBitmapFromMemory(
-        width, height, GUID_WICPixelFormat32bppBGRA, (UINT)stride,
-        (UINT)pixelData.size(), pixelData.data(), ppBitmap);
-  }
-}
-
-// ----------------------------------------------------------------------------
-// TinyEXR Decoder
-// ----------------------------------------------------------------------------
-HRESULT CImageLoader::LoadTinyExrImage(LPCWSTR filePath, IWICBitmap **ppBitmap,
-                                       ImageMetadata *pMetadata) {
-  // Read file to memory (Solves Path and Locking issues)
-  std::vector<uint8_t> buf;
-  if (!ReadFileToVector(filePath, buf))
-    return E_FAIL;
-
-  int width = 0, height = 0;
-  std::vector<float> pixelData;
-
-  // Use Memory Loader
-  if (!TinyExrLoader::LoadEXRFromMemory(buf.data(), buf.size(), &width, &height,
-                                        pixelData)) {
-    return E_FAIL;
-  }
-
-  if (pMetadata) {
-    pMetadata->Width = (uint32_t)width;
-    pMetadata->Height = (uint32_t)height;
-    pMetadata->Format = L"EXR";
-    pMetadata->FormatDetails = L"OpenEXR (Linear Float)";
-    pMetadata->colorInfo.dataSpace = QuickView::PixelDataSpace::SceneLinear;
-    pMetadata->colorInfo.transfer = QuickView::TransferFunction::Linear;
-    pMetadata->colorInfo.primaries =
-        QuickView::ColorPrimaries::SRGB; // TinyEXR default
-    pMetadata->colorInfo.nominalBitDepth =
-        16; // Half or Float usually, ScRgb style
-
-    pMetadata->hdrMetadata.isValid = true;
-    pMetadata->hdrMetadata.isHdr = true;
-    pMetadata->hdrMetadata.isSceneLinear = true;
-    pMetadata->hdrMetadata.transfer = QuickView::TransferFunction::Linear;
-    pMetadata->hdrMetadata.primaries = QuickView::ColorPrimaries::SRGB;
-  }
-
-  // TinyEXR returns RGBA floats.
-  // Create WIC Bitmap (128bpp RGBA Float)
-  size_t stride = width * 4 * sizeof(float);
-  // Note: pixelData.size() is count of floats. Size in bytes is size() *
-  // sizeof(float).
-  return CreateWICBitmapFromMemory(
-      width, height, GUID_WICPixelFormat128bppRGBAFloat, (UINT)stride,
-      (UINT)(pixelData.size() * sizeof(float)), (BYTE *)pixelData.data(),
-      ppBitmap);
-}
 
 // ----------------------------------------------------------------------------
 // NanoSVG Decoder (SVG Support)
@@ -14074,281 +11468,7 @@ static HRESULT GetMetadataGPS(IWICMetadataQueryReader *reader,
   return S_OK;
 }
 
-// [RAW+JPEG Pairing] Capture-time fallback reader for everything easyexif
-// (JPEG-only) cannot parse. Dispatches by classification: RAW via a LibRaw
-// metadata parse (open_file only, no unpack -- a few ms), anything else
-// (HEIF, XMP-only JPEG) via a WIC metadata-only query (the same query paths
-// PopulateExifFromQueryReader uses). Registered into FileNavigator at
-// startup; it lives here because the unit-test binary links FileNavigator
-// without LibRaw/WIC. Returns 0 when unavailable.
-int64_t ReadCaptureTimeFallback(const wchar_t *filePath) {
-  if (!filePath)
-    return 0;
 
-  if (QuickView::IsRawPath(filePath)) {
-    // Allocate LibRaw on heap to avoid ~750 KB stack frame overflow
-    std::unique_ptr<LibRaw> rawPtr(new (std::nothrow) LibRaw());
-    if (!rawPtr)
-      return 0;
-    LibRaw &RawProcessor = *rawPtr;
-
-#ifdef _WIN32
-    if (RawProcessor.open_file(filePath) != LIBRAW_SUCCESS)
-      return 0;
-#else
-    std::string pathUtf8;
-    int len = WideCharToMultiByte(CP_UTF8, 0, filePath, -1, NULL, 0, NULL, NULL);
-    if (len <= 0)
-      return 0;
-    pathUtf8.resize(len);
-    WideCharToMultiByte(CP_UTF8, 0, filePath, -1, &pathUtf8[0], len, NULL, NULL);
-    pathUtf8.pop_back();
-
-    if (RawProcessor.open_file(pathUtf8.c_str()) != LIBRAW_SUCCESS)
-      return 0;
-#endif
-    return (int64_t)RawProcessor.imgdata.other.timestamp;
-  }
-
-  // WIC metadata-only read. The verification thread owns no COM apartment,
-  // so initialize one locally; scope the COM objects so they release first.
-  const HRESULT coInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-  int64_t result = 0;
-  {
-    ComPtr<IWICImagingFactory> factory;
-    ComPtr<IWICBitmapDecoder> decoder;
-    ComPtr<IWICBitmapFrameDecode> frame;
-    ComPtr<IWICMetadataQueryReader> reader;
-    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
-                                   CLSCTX_INPROC_SERVER,
-                                   IID_PPV_ARGS(&factory))) &&
-        SUCCEEDED(factory->CreateDecoderFromFilename(
-            filePath, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand,
-            &decoder)) &&
-        SUCCEEDED(decoder->GetFrame(0, &frame)) &&
-        SUCCEEDED(frame->GetMetadataQueryReader(&reader))) {
-      static const wchar_t *kDateQueries[] = {
-          L"/app1/ifd/exif/{ushort=36867}", L"/ifd/exif/{ushort=36867}",
-          L"/xmp/exif:DateTimeOriginal",    L"/app1/ifd/{ushort=306}",
-          L"/ifd/{ushort=306}",             L"/xmp/tiff:DateTime",
-          L"/xmp/xmp:CreateDate"};
-      for (const auto *query : kDateQueries) {
-        PROPVARIANT var;
-        PropVariantInit(&var);
-        if (FAILED(reader->GetMetadataByName(query, &var)))
-          continue;
-        std::string dateStr;
-        if (var.vt == VT_LPSTR && var.pszVal) {
-          dateStr = var.pszVal;
-        } else if ((var.vt == VT_LPWSTR && var.pwszVal) ||
-                   (var.vt == VT_BSTR && var.bstrVal)) {
-          // EXIF timestamps are ASCII digits/colons; narrow directly
-          const wchar_t *w = (var.vt == VT_LPWSTR) ? var.pwszVal : var.bstrVal;
-          for (; *w; ++w)
-            dateStr.push_back((char)(*w & 0x7F));
-        }
-        PropVariantClear(&var);
-        if (!dateStr.empty()) {
-          result = FileNavigator::ParseExifDateTime(dateStr);
-          if (result != 0)
-            break;
-        }
-      }
-    }
-  }
-  if (SUCCEEDED(coInit))
-    CoUninitialize();
-  return result;
-}
-
-// [v5.1] LibRaw Metadata Helper
-static HRESULT ReadMetadataLibRaw(LPCWSTR filePath,
-                                  CImageLoader::ImageMetadata *pMetadata,
-                                  bool markAsRawHdr = true) {
-  if (!pMetadata)
-    return E_INVALIDARG;
-
-  // Use LibRaw to extract ISO, Shutter, etc. fast.
-  // Allocate LibRaw on heap to avoid ~750 KB stack frame overflow
-  std::unique_ptr<LibRaw> rawPtr(new (std::nothrow) LibRaw());
-  if (!rawPtr)
-    return E_OUTOFMEMORY;
-  LibRaw &RawProcessor = *rawPtr;
-
-#ifdef _WIN32
-  if (RawProcessor.open_file(filePath) != LIBRAW_SUCCESS)
-    return E_FAIL;
-#else
-  // Conversion helper for LibRaw::open_file
-  std::string pathUtf8;
-  {
-    int len =
-        WideCharToMultiByte(CP_UTF8, 0, filePath, -1, NULL, 0, NULL, NULL);
-    if (len > 0) {
-      pathUtf8.resize(len);
-      WideCharToMultiByte(CP_UTF8, 0, filePath, -1, &pathUtf8[0], len, NULL,
-                          NULL);
-      pathUtf8.pop_back(); // Remove null terminator from string size
-    }
-  }
-
-  if (RawProcessor.open_file(pathUtf8.c_str()) != LIBRAW_SUCCESS)
-    return E_FAIL;
-#endif
-
-  // [v5.8] Dimensions
-  if (RawProcessor.imgdata.sizes.width > 0 &&
-      RawProcessor.imgdata.sizes.height > 0) {
-    pMetadata->Width = RawProcessor.imgdata.sizes.width;
-    pMetadata->Height = RawProcessor.imgdata.sizes.height;
-  }
-
-  // ISO
-  if (RawProcessor.imgdata.other.iso_speed > 0) {
-    pMetadata->ISO = std::to_wstring((int)RawProcessor.imgdata.other.iso_speed);
-  }
-
-  // Shutter (Aperture/Shutter in 'other')
-  if (RawProcessor.imgdata.other.shutter > 0.0f) {
-    float s = RawProcessor.imgdata.other.shutter;
-    wchar_t buf[32];
-    if (s >= 1.0f)
-      swprintf_s(buf, L"%.1fs", s);
-    else
-      swprintf_s(buf, L"1/%.0fs", 1.0f / s);
-    pMetadata->Shutter = buf;
-  }
-
-  // Aperture
-  if (RawProcessor.imgdata.other.aperture > 0.0f) {
-    wchar_t buf[32];
-    swprintf_s(buf, L"f/%.1f", RawProcessor.imgdata.other.aperture);
-    pMetadata->Aperture = buf;
-  }
-
-  // Focal Length
-  if (RawProcessor.imgdata.other.focal_len > 0.0f) {
-    wchar_t buf[32];
-    swprintf_s(buf, L"%.0fmm", RawProcessor.imgdata.other.focal_len);
-    pMetadata->Focal = buf;
-  }
-
-  // Date
-  if (RawProcessor.imgdata.other.timestamp > 0) {
-    time_t t = RawProcessor.imgdata.other.timestamp;
-    tm tmBuf;
-    localtime_s(&tmBuf, &t);
-    wchar_t buf[64];
-    swprintf_s(buf, L"%04d-%02d-%02d %02d:%02d",
-               tmBuf.tm_year + 1900, tmBuf.tm_mon + 1, tmBuf.tm_mday,
-               tmBuf.tm_hour, tmBuf.tm_min);
-    pMetadata->Date = buf;
-  }
-
-  // Model
-  if (RawProcessor.imgdata.idata.model[0] != 0) {
-    std::string model = RawProcessor.imgdata.idata.model;
-    pMetadata->Model = std::wstring(model.begin(), model.end());
-  }
-
-  // Make
-  if (RawProcessor.imgdata.idata.make[0] != 0) {
-    std::string make = RawProcessor.imgdata.idata.make;
-    pMetadata->Make = std::wstring(make.begin(), make.end());
-  }
-
-  // [v5.2] Lens Model
-  if (RawProcessor.imgdata.lens.Lens[0] != 0) {
-    std::string lens = RawProcessor.imgdata.lens.Lens;
-    pMetadata->Lens = std::wstring(lens.begin(), lens.end());
-  }
-
-  // Software / Firmware
-  if (pMetadata->Software.empty() && RawProcessor.imgdata.idata.software[0] != 0) {
-    const char *swPtr = RawProcessor.imgdata.idata.software;
-    size_t swLen = 0;
-    while (swLen < sizeof(RawProcessor.imgdata.idata.software) && swPtr[swLen] != '\0')
-      ++swLen;
-    pMetadata->Software.assign(swPtr, swPtr + swLen);
-  }
-
-  // Metering Mode
-  if (pMetadata->MeteringMode.empty()) {
-    switch (RawProcessor.imgdata.shootinginfo.MeteringMode) {
-    case 1: pMetadata->MeteringMode = L"Average"; break;
-    case 2: pMetadata->MeteringMode = L"Center Weighted"; break;
-    case 3: pMetadata->MeteringMode = L"Spot"; break;
-    case 4: pMetadata->MeteringMode = L"MultiSpot"; break;
-    case 5: pMetadata->MeteringMode = L"Pattern"; break;
-    case 6: pMetadata->MeteringMode = L"Partial"; break;
-    case 255: pMetadata->MeteringMode = L"Other"; break;
-    default: break;
-    }
-  }
-
-  // Exposure Program
-  if (pMetadata->ExposureProgram.empty()) {
-    switch (RawProcessor.imgdata.shootinginfo.ExposureProgram) {
-    case 1: pMetadata->ExposureProgram = L"Manual"; break;
-    case 2: pMetadata->ExposureProgram = L"Normal"; break;
-    case 3: pMetadata->ExposureProgram = L"Aperture Priority"; break;
-    case 4: pMetadata->ExposureProgram = L"Shutter Priority"; break;
-    case 5: pMetadata->ExposureProgram = L"Creative"; break;
-    case 6: pMetadata->ExposureProgram = L"Action"; break;
-    case 7: pMetadata->ExposureProgram = L"Portrait"; break;
-    case 8: pMetadata->ExposureProgram = L"Landscape"; break;
-    default: break;
-    }
-  }
-
-  // Color Space
-  if (pMetadata->ColorSpace.empty()) {
-    switch (RawProcessor.imgdata.makernotes.common.ColorSpace) {
-    case 1: pMetadata->ColorSpace = L"sRGB"; break;
-    case 2: pMetadata->ColorSpace = L"Adobe RGB"; break;
-    case 65535: pMetadata->ColorSpace = L"Uncalibrated"; break;
-    default: break;
-    }
-  }
-
-  // GPS
-  if (!pMetadata->HasGPS) {
-    const auto &gps = RawProcessor.imgdata.other.parsed_gps;
-    if (gps.gpsparsed != 0) {
-      double lat = static_cast<double>(gps.latitude[0]) +
-                   static_cast<double>(gps.latitude[1]) / 60.0 +
-                   static_cast<double>(gps.latitude[2]) / 3600.0;
-      if (gps.latref == 'S' || gps.latref == 's')
-        lat = -lat;
-      double lon = static_cast<double>(gps.longitude[0]) +
-                   static_cast<double>(gps.longitude[1]) / 60.0 +
-                   static_cast<double>(gps.longitude[2]) / 3600.0;
-      if (gps.longref == 'W' || gps.longref == 'w')
-        lon = -lon;
-      if (lat != 0.0 || lon != 0.0) {
-        pMetadata->HasGPS = true;
-        pMetadata->Latitude = lat;
-        pMetadata->Longitude = lon;
-        pMetadata->Altitude = (gps.altref == 1)
-                                  ? -static_cast<double>(gps.altitude)
-                                  : static_cast<double>(gps.altitude);
-      }
-    }
-  }
-
-  if (markAsRawHdr) {
-    // [HDR] RAW files are inherently high dynamic range and scene-linear
-    pMetadata->colorInfo.dataSpace = QuickView::PixelDataSpace::SceneLinear;
-    pMetadata->colorInfo.transfer = QuickView::TransferFunction::Linear;
-    pMetadata->colorInfo.nominalBitDepth = 14; // Typical RAW bit depth
-    pMetadata->hdrMetadata.isValid = true;
-    pMetadata->hdrMetadata.isHdr = true;
-    pMetadata->hdrMetadata.isSceneLinear = true;
-    pMetadata->hdrMetadata.transfer = QuickView::TransferFunction::Linear;
-  }
-
-  return S_OK;
-}
 
 // [v5.1] Metadata Dispatcher
 // [v5.3] Shared EXIF Extraction logic for WIC (File & Memory)
@@ -14770,26 +11890,7 @@ HRESULT CImageLoader::ReadMetadata(LPCWSTR filePath, ImageMetadata *pMetadata,
 
   // File Stats already populated above
 
-  // 2. Dispatch
-  if (pMetadata->Format == L"RAW" || pMetadata->Format == L"Raw" ||
-      pMetadata->Format == L"Unknown") {
-    // Try LibRaw first for metadata (RAW formats plus HEIF, whose embedded
-    // EXIF LibRaw also parses)
-    if (QuickView::IsRawPath(filePath)) {
-      if (SUCCEEDED(ReadMetadataLibRaw(filePath, pMetadata))) {
-        // RAW metadata fully parsed via LibRaw; do not fall back to WIC /
-        // Windows Raw Image Extension.
-        return S_OK;
-      }
-    } else if (QuickView::IsHeifPath(filePath)) {
-      if (SUCCEEDED(ReadMetadataLibRaw(filePath, pMetadata, false))) {
-        // LibRaw succeeded for partial EXIF; continue to WIC for full
-        // HEIF EXIF/ICC/HDR metadata.
-      }
-    }
-  }
-
-  // 3. WIC Fallback (for JPEG, PNG, or if LibRaw failed/didn't have GPS)
+  // 2. WIC metadata (EXIF, GPS, ICC)
   if (!m_wicFactory)
     return S_OK;
 
@@ -15650,11 +12751,6 @@ HRESULT CImageLoader::LoadThumbJXL_DC(const uint8_t *pFile, size_t fileSize,
 
       // [Diagnostic] Log encoding mode to help debug DC detection failures
       {
-        QV_LOG("JXL_DC", TraceLoggingUInt32(info.xsize, "Width"),
-               TraceLoggingUInt32(info.ysize, "Height"),
-               TraceLoggingUInt32(info.bits_per_sample, "Bits"),
-               TraceLoggingBool(info.uses_original_profile, "Modular"),
-               TraceLoggingBool(info.have_preview, "HavePreview"));
       }
     } else if (status == JXL_DEC_COLOR_ENCODING) {
       ExtractJxlOutputColorMetadata(
@@ -15752,9 +12848,6 @@ HRESULT CImageLoader::LoadThumbJXL_DC(const uint8_t *pFile, size_t fileSize,
               return cleanup(E_FAIL);
             }
 
-            QV_LOG("JXL_DC", TraceLoggingString("PreviewFallback", "Action"),
-                   TraceLoggingUInt32(info.preview.xsize, "PreviewW"),
-                   TraceLoggingUInt32(info.preview.ysize, "PreviewH"));
             continue;
           }
         }
@@ -15768,12 +12861,6 @@ HRESULT CImageLoader::LoadThumbJXL_DC(const uint8_t *pFile, size_t fileSize,
       //   2. Non-progressive lossy encoding → No progressive passes at all
       //   3. Progressive but ratio not in [4,16] range
       {
-        QV_LOG("JXL_DC", TraceLoggingString("No18DC", "Action"),
-               TraceLoggingBool(isProgressive, "Progressive"),
-               TraceLoggingBool(info.uses_original_profile, "Modular"),
-               TraceLoggingBool(info.have_preview, "HavePreview"),
-               TraceLoggingUInt32(info.xsize, "Width"),
-               TraceLoggingUInt32(info.ysize, "Height"));
       }
 
       bool isSmallEnough = ((uint64_t)info.xsize * info.ysize) < 2000000; // 2MP
@@ -15806,7 +12893,6 @@ HRESULT CImageLoader::LoadThumbJXL_DC(const uint8_t *pFile, size_t fileSize,
         // Too large for FastLane full decode or too massive for HeavyLane CPU
         // decoding. We fake a 1x1 transparent pixel to satisfy the pipeline and
         // unlock Titan Mode.
-        QV_LOG("JXL_DC", TraceLoggingString("FakeBase LargeImage", "Action"));
 
         pData->pixels.assign(
             4, 0); // 1 pixel, 4 channels (RGBA), all 0 (transparent)
@@ -16112,36 +13198,6 @@ HRESULT CImageLoader::LoadFastPass(LPCWSTR filePath, ThumbData *pData) {
       // enough)" Let's stick to E_FAIL for safety in first pass. If DC fails,
       // returned invalid.
     }
-    return E_FAIL;
-  } else if (format == L"RAW") {
-    // [v9.0] RAW Fast Pass: Use Embedded Preview
-    QuickView::Codec::DecodeContext ctx;
-    ctx.forcePreview = true;
-
-    struct RawAllocCtx {
-      ThumbData *p;
-    };
-    RawAllocCtx ractx = {pData};
-    ctx.allocator = {.pfn = [](void *c, size_t s) -> uint8_t * {
-                       auto *p = static_cast<RawAllocCtx *>(c)->p;
-                       p->pixels.resize(s);
-                       return p->pixels.data();
-                     },
-                     .ctx = &ractx};
-
-    QuickView::Codec::DecodeResult res;
-    HRESULT hr = QuickView::Codec::RawCodec::Load(filePath, ctx, res);
-
-    if (SUCCEEDED(hr)) {
-      pData->width = res.width;
-      pData->height = res.height;
-      pData->stride = res.stride;
-      pData->isValid = true;
-      pData->loaderName = res.metadata.LoaderName;
-      pData->isBlurry = false; // Previews are reasonably sharp
-      return S_OK;
-    }
-    // If fail, fall through to E_FAIL (HeavyLane will pick it up)
     return E_FAIL;
   }
 
@@ -16639,21 +13695,9 @@ static void ClassifyImageHeader(CImageLoader &loader, LPCWSTR filePath,
              result.format == L"GIF") {
     result.type = (pixels <= 4000000) ? ImageType::TypeA_Sprint
                                       : ImageType::TypeB_Heavy;
-  } else if (result.format == L"RAW" || result.format == L"TIFF") {
-    result.hasEmbeddedThumb = true;
-    int previewW = 0, previewH = 0;
-    if (SUCCEEDED(loader.GetEmbeddedPreviewInfo(filePath, &previewW, &previewH))) {
-      result.embeddedPreviewWidth = previewW;
-      result.embeddedPreviewHeight = previewH;
-      result.embeddedPreviewIsJpeg = true;
-
-      int64_t previewPixels = (int64_t)previewW * previewH;
-      result.type = (previewPixels > 0 && previewPixels < 2'000'000)
-                        ? ImageType::TypeA_Sprint
-                        : ImageType::TypeB_Heavy;
-    } else {
-      result.type = ImageType::TypeB_Heavy;
-    }
+  } else if (result.format == L"TIFF") {
+    result.type = (pixels > 0 && pixels <= 8500000) ? ImageType::TypeA_Sprint
+                                                    : ImageType::TypeB_Heavy;
   } else if (result.format == L"AVIF" || result.format == L"HEIC") {
     result.type = (pixels > 0 && pixels <= 4000000) ? ImageType::TypeA_Sprint
                                                     : ImageType::TypeB_Heavy;
@@ -16743,67 +13787,9 @@ CImageLoader::ImageHeaderInfo CImageLoader::PeekHeader(LPCWSTR filePath) {
   std::wstring physicalPath = filePath;
   uint32_t multiPageIndex = 0;
   bool isMultiPageVirtual = ResolveMultiPageVirtualPath(filePath, physicalPath, multiPageIndex);
-  if (isMultiPageVirtual) {
-    result.type = ImageType::TypeA_Sprint;
-    result.fileSize = QuickView::QueryFileSize(physicalPath.c_str());
-    result.format = DetectFormatFromContent(physicalPath.c_str());
-    result.width = 1693;
-    result.height = 2472;
-    return result;
-  }
 
-  // === Archive VFS Support ===
+
   std::wstring pathStr(filePath);
-  if (pathStr.find(L"|") != std::wstring::npos) {
-    result.type = ImageType::TypeA_Sprint; // VFS entries route through memory
-                                           // decoder usually small enough
-
-    std::wstring archivePath;
-    size_t entryIndex;
-    if (FileNavigator::ParseVirtualPath(pathStr, archivePath, entryIndex)) {
-      QuickView::IArchive *archive = g_navigator.GetArchive();
-      // Thread-safety: Reading from already valid archive metadata is generally
-      // safe
-      if (archive && archive->IsValid() &&
-          archivePath == g_navigator.m_archivePath) {
-        if (entryIndex < archive->GetEntryCount()) {
-          result.fileSize = archive->GetEntry(entryIndex).uncompSize;
-        }
-      }
-    }
-
-    // Zero-allocation extension extraction for format guessing
-    size_t lastDot = pathStr.find_last_of(L".");
-    if (lastDot != std::wstring::npos) {
-      std::wstring ext = pathStr.substr(lastDot);
-      std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
-      if (ext == L".png" || ext == L".apng")
-        result.format = L"PNG";
-      else if (ext == L".gif")
-        result.format = L"GIF";
-      else if (ext == L".webp")
-        result.format = L"WEBP";
-      else if (ext == L".avif" || ext == L".avifs")
-        result.format = L"AVIF";
-      else if (ext == L".jxl")
-        result.format = L"JXL";
-      else if (ext == L".emf" || ext == L".emz")
-        result.format = L"EMF";
-      else if (ext == L".wmf" || ext == L".wmz")
-        result.format = L"WMF";
-      else
-        result.format = L"JPEG"; // Fallback
-    } else {
-      result.format = L"JPEG";
-    }
-
-    // [v6.0.8] Set minimum dimensions to prevent Layout/Titan logic from
-    // stalling on 0x0
-    result.width = 1693; // Assume typical smartphone photo for layout hint
-    result.height = 2472;
-
-    return result;
-  }
 
   // Get file size
   result.fileSize = QuickView::QueryFileSize(filePath);
@@ -16890,52 +13876,11 @@ HRESULT CImageLoader::LoadToFrame(
     }
   };
 
-  // === Archive VFS Support & Multi-page Virtual Paths ===
+
   std::wstring pathStr(filePath);
   std::wstring multiPageHost;
   uint32_t multiPageIdx = 0;
   const bool isMultiPageVirtual = ResolveMultiPageVirtualPath(filePath, multiPageHost, multiPageIdx);
-  if (pathStr.find(L"|") != std::wstring::npos && !isMultiPageVirtual) {
-    std::wstring archivePath;
-    size_t entryIndex;
-    if (FileNavigator::ParseVirtualPath(pathStr, archivePath, entryIndex)) {
-      QV_LOG("LoadToFrame_Archive",
-             TraceLoggingWideString(archivePath.c_str(), "Archive"),
-             TraceLoggingUInt64(entryIndex, "Index"));
-      QuickView::IArchive *archive = g_navigator.GetArchive();
-      std::shared_ptr<QuickView::IArchive> cachedArchive;
-      if (!archive || archivePath != g_navigator.m_archivePath) {
-        cachedArchive = QuickView::IArchive::OpenCached(archivePath);
-        archive = cachedArchive.get();
-      }
-
-      if (archive && archive->IsValid() &&
-          entryIndex < archive->GetEntryCount()) {
-        const QuickView::ArchiveEntry &entry = archive->GetEntry(entryIndex);
-        size_t rawSize = entry.uncompSize;
-
-        // Zero-allocation buffer provisioning (No new/delete needed here)
-        uint8_t *rawData = AllocateBuffer(rawSize);
-
-        size_t written = archive->ExtractEntry(entryIndex, rawData, rawSize);
-        if (rawData && written > 0) {
-          QV_LOG("LoadToFrame_Extracted", TraceLoggingUInt64(written, "Size"));
-          HRESULT hr = LoadToFrameFromMemory(
-              rawData, written, outFrame, arena, targetWidth, targetHeight,
-              pLoaderName, pMetadata, targetHdrHeadroomStops, nullptr, preserveFloat);
-          // rawData lifecycle is managed by LoadToFrameFromMemory or the Arena.
-          // No manual delete here!
-          if (!arena)
-            _aligned_free(rawData); // Fallback free if arena was null
-          return hr;
-        } else {
-        }
-        if (!arena && rawData)
-          _aligned_free(rawData);
-      }
-      return E_FAIL;
-    }
-  }
   // ===========================
 
   LPCWSTR physicalFilePath = isMultiPageVirtual ? multiPageHost.c_str() : filePath;
@@ -17116,549 +14061,6 @@ HRESULT CImageLoader::LoadToFrame(
 
     SetupDeleter(res.pixels);
     return S_OK;
-  }
-  // Fall through to SVG or WIC Fallback
-
-  // ========================================================================
-  // SVG Path (NanoSVG) - Re-Rasterization Support
-  // ========================================================================
-  // SVG is special: vector format, can rasterize at ANY target resolution.
-  // This enables "lossless zoom" - re-rasterize when user zooms in.
-  // ========================================================================
-  if (format == L"SVG" || format == L"Unknown") {
-    // Check file extension for SVG/SVGZ (magic detection might fail for XML)
-    const std::wstring_view svgExt = QuickView::ExtensionOf(filePath);
-    const bool isSvg = QuickView::ExtEqualsIgnoreCase(svgExt, L".svg") ||
-                       QuickView::ExtEqualsIgnoreCase(svgExt, L".svgz");
-
-    if (isSvg) {
-      std::vector<uint8_t> fileData;
-      if (!ReadFileToVector(filePath, fileData))
-        return E_FAIL;
-
-      if (checkCancel && checkCancel())
-        return E_ABORT;
-
-      // Inflate gzip-compressed SVGZ streams before sanitization
-      if (fileData.size() >= 2 && fileData[0] == 0x1F && fileData[1] == 0x8B) {
-        std::vector<uint8_t> inflated;
-        if (!InflateGzip(fileData.data(), fileData.size(), inflated) ||
-            inflated.empty()) {
-          return E_FAIL;
-        }
-        fileData = std::move(inflated);
-      }
-
-      // Hybrid D2D SVG Path (D3D11 WARP Device Architecture)
-      // Debugging: Added detailed HRESULT logs.
-
-      // [Fix] Universal SVG Sanitizer & Style Inliner
-      // Issues:
-      // 1. Direct2D fails on non-ASCII IDs (Paint Server Resolution Failure).
-      // 2. Direct2D ignores <style> in <defs>, causing missing fills (Black
-      // Silhouette/Invisibility).
-      if (!fileData.empty()) {
-        std::string svgContent(fileData.begin(), fileData.end());
-
-        // =========================================================
-        // PHASE 1: ID SANITIZATION (Fix Broken Links)
-        // =========================================================
-        {
-          std::vector<std::pair<std::string, std::string>> replacements;
-          int count = 0;
-
-          size_t pos_id = 0;
-          while ((pos_id = svgContent.find("id=\"", pos_id)) !=
-                 std::string::npos) {
-            pos_id += 4;
-            size_t end_id = svgContent.find("\"", pos_id);
-            if (end_id == std::string::npos)
-              break;
-
-            std::string val = svgContent.substr(pos_id, end_id - pos_id);
-            pos_id = end_id + 1;
-
-            bool unsafe = false;
-            for (unsigned char c : val) {
-              if (c > 127) {
-                unsafe = true;
-                break;
-              }
-            }
-            // Also consider spaces or weird symbols as unsafe for D2D
-            // validation
-            if (!unsafe && val.find_first_not_of(
-                               "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTU"
-                               "VWXYZ0123456789_-.") != std::string::npos) {
-              unsafe = true;
-            }
-
-            if (unsafe) {
-              bool dup = false;
-              for (const auto& [k, v] : replacements) {
-                if (k == val) {
-                  dup = true;
-                  break;
-                }
-              }
-              if (!dup) {
-                char buf[64];
-                sprintf_s(buf, "qv_fix_%d", count++);
-                replacements.emplace_back(std::move(val), std::string(buf));
-              }
-            }
-          }
-
-          // Apply ID Replacements
-          if (!replacements.empty()) {
-            MultiReplace(svgContent, replacements);
-            QV_LOG("SVG_Sanitize", TraceLoggingString("IDsSanitized", "Action"),
-                   TraceLoggingInt32((int)replacements.size(), "Count"));
-          }
-        }
-
-        // =========================================================
-        // PHASE 2: STYLE INLINER (Fix Black Silhouette)
-        // =========================================================
-        // D2D ignores <style> in <defs>. We extract CSS rules from
-        // <style> blocks and inline fill/stroke directly onto elements.
-        // Uses string_view zero-copy parsing. No std::regex.
-        // =========================================================
-        {
-          int inlinedCount = 0;
-
-          // --- Utility lambdas (string_view based) ---
-          auto SkipWS = [](std::string_view sv, size_t p) -> size_t {
-            while (p < sv.size() && (sv[p] == ' ' || sv[p] == '\t' ||
-                                     sv[p] == '\n' || sv[p] == '\r'))
-              ++p;
-            return p;
-          };
-          auto TrimSV = [](std::string_view sv) -> std::string_view {
-            size_t s = 0, e = sv.size();
-            while (s < e && (sv[s] == ' ' || sv[s] == '\t' || sv[s] == '\n' ||
-                             sv[s] == '\r'))
-              ++s;
-            while (e > s && (sv[e - 1] == ' ' || sv[e - 1] == '\t' ||
-                             sv[e - 1] == '\n' || sv[e - 1] == '\r'))
-              --e;
-            return sv.substr(s, e - s);
-          };
-          // Extract "prop: value" from a CSS body string_view
-          auto ExtractCSSProp = [&](std::string_view body,
-                                    const char *prop) -> std::string_view {
-            size_t propLen = strlen(prop);
-            size_t p = 0;
-            while (p < body.size()) {
-              size_t found = body.find(prop, p);
-              if (found == std::string_view::npos)
-                return {};
-              // Ensure it's at property boundary (start of body or after ; or
-              // whitespace)
-              bool atBound = (found == 0) || body[found - 1] == ';' ||
-                             body[found - 1] == ' ' ||
-                             body[found - 1] == '\t' ||
-                             body[found - 1] == '\n' ||
-                             body[found - 1] == '\r' || body[found - 1] == '{';
-              size_t afterKey = found + propLen;
-              if (atBound && afterKey < body.size() && body[afterKey] == ':') {
-                size_t valStart = afterKey + 1;
-                // Skip whitespace after ':'
-                while (valStart < body.size() &&
-                       (body[valStart] == ' ' || body[valStart] == '\t'))
-                  ++valStart;
-                size_t valEnd = body.find(';', valStart);
-                if (valEnd == std::string_view::npos)
-                  valEnd = body.size();
-                return TrimSV(body.substr(valStart, valEnd - valStart));
-              }
-              p = found + 1;
-            }
-            return {};
-          };
-          // Check if a multi-class attribute value contains a specific class
-          // token
-          auto HasClassToken = [](std::string_view classVal,
-                                  std::string_view token) -> bool {
-            size_t p = 0;
-            while (p < classVal.size()) {
-              // Skip leading whitespace
-              while (p < classVal.size() &&
-                     (classVal[p] == ' ' || classVal[p] == '\t'))
-                ++p;
-              if (p >= classVal.size())
-                return false;
-              size_t end = p;
-              while (end < classVal.size() && classVal[end] != ' ' &&
-                     classVal[end] != '\t')
-                ++end;
-              if (classVal.substr(p, end - p) == token)
-                return true;
-              p = end;
-            }
-            return false;
-          };
-
-          // Collected CSS rules: className -> {fill, stroke}
-          struct CSSRule {
-            std::string className;
-            std::string fill;
-            std::string stroke;
-          };
-          std::vector<CSSRule> cssRules;
-
-          // --- Pass 1: Parse all <style> blocks ---
-          size_t styleSearch = 0;
-          while (true) {
-            size_t styleStart = svgContent.find("<style", styleSearch);
-            if (styleStart == std::string::npos)
-              break;
-            // Find end of opening tag '>'
-            size_t tagClose = svgContent.find('>', styleStart);
-            if (tagClose == std::string::npos)
-              break;
-            size_t contentStart = tagClose + 1;
-            size_t styleEnd = svgContent.find("</style>", contentStart);
-            if (styleEnd == std::string::npos)
-              styleEnd = svgContent.find("</style", contentStart);
-            if (styleEnd == std::string::npos)
-              break;
-
-            std::string_view styleBlock(svgContent.data() + contentStart,
-                                        styleEnd - contentStart);
-
-            // Parse CSS rules within this <style> block
-            size_t rp = 0;
-            while (rp < styleBlock.size()) {
-              // Find '.' that starts a class selector
-              size_t dot = styleBlock.find('.', rp);
-              if (dot == std::string_view::npos)
-                break;
-
-              size_t nameStart = dot + 1;
-              if (nameStart >= styleBlock.size())
-                break;
-
-              // Validate: class name must start with letter, underscore, or
-              // hyphen
-              char firstCh = styleBlock[nameStart];
-              if (!isalpha((unsigned char)firstCh) && firstCh != '_' &&
-                  firstCh != '-') {
-                rp = nameStart;
-                continue;
-              }
-
-              // Read class name (alphanumeric, underscore, hyphen)
-              size_t nameEnd = nameStart;
-              while (nameEnd < styleBlock.size()) {
-                char c = styleBlock[nameEnd];
-                if (isalnum((unsigned char)c) || c == '_' || c == '-')
-                  ++nameEnd;
-                else
-                  break;
-              }
-              if (nameEnd == nameStart) {
-                rp = nameEnd;
-                continue;
-              }
-
-              std::string_view clsName =
-                  styleBlock.substr(nameStart, nameEnd - nameStart);
-
-              // Find opening brace
-              size_t bo = styleBlock.find('{', nameEnd);
-              if (bo == std::string_view::npos)
-                break;
-              size_t bc = styleBlock.find('}', bo);
-              if (bc == std::string_view::npos)
-                break;
-
-              std::string_view body = styleBlock.substr(bo + 1, bc - bo - 1);
-
-              // Extract fill and stroke
-              std::string_view fillSV = ExtractCSSProp(body, "fill");
-              std::string_view strokeSV = ExtractCSSProp(body, "stroke");
-
-              if (!fillSV.empty() || !strokeSV.empty()) {
-                CSSRule *rulePtr = nullptr;
-                for (auto &existing : cssRules) {
-                  if (existing.className == clsName) {
-                    rulePtr = &existing;
-                    break;
-                  }
-                }
-                if (!rulePtr) {
-                  cssRules.push_back(CSSRule{std::string(clsName), {}, {}});
-                  rulePtr = &cssRules.back();
-                }
-                if (!fillSV.empty() && rulePtr->fill.empty())
-                  rulePtr->fill = std::string(fillSV);
-                if (!strokeSV.empty() && rulePtr->stroke.empty())
-                  rulePtr->stroke = std::string(strokeSV);
-              }
-
-              rp = bc + 1;
-            }
-
-            styleSearch = styleEnd + 8; // skip "</style>"
-          }
-
-          // --- Pass 2: Inline extracted rules onto elements ---
-          if (!cssRules.empty()) {
-            // Build injection map: for each class, build the attribute prefix
-            // string e.g. fill="url(#ID)" stroke="#000"
-            struct Injection {
-              std::string className;
-              std::string attrPrefix;
-            };
-            std::vector<Injection> injections;
-            injections.reserve(cssRules.size());
-            for (const auto &rule : cssRules) {
-              std::string prefix;
-              if (!rule.fill.empty()) {
-                prefix += "fill=\"";
-                prefix += rule.fill;
-                prefix += "\" ";
-              }
-              if (!rule.stroke.empty()) {
-                prefix += "stroke=\"";
-                prefix += rule.stroke;
-                prefix += "\" ";
-              }
-              if (!prefix.empty()) {
-                injections.push_back({rule.className, std::move(prefix)});
-              }
-            }
-
-            // Scan for class= attributes and inject
-            // We rebuild the string once, processing all class= occurrences
-            std::string result;
-            result.reserve(svgContent.size() + svgContent.size() / 8);
-            size_t lastCopy = 0;
-            size_t scanPos = 0;
-
-            while (scanPos < svgContent.size()) {
-              // Find "class" keyword
-              size_t classPos = svgContent.find("class", scanPos);
-              if (classPos == std::string::npos)
-                break;
-
-              // Skip whitespace and '='
-              size_t eq = SkipWS(svgContent, classPos + 5);
-              if (eq >= svgContent.size() || svgContent[eq] != '=') {
-                scanPos = classPos + 5;
-                continue;
-              }
-              size_t qStart = SkipWS(svgContent, eq + 1);
-              if (qStart >= svgContent.size())
-                break;
-
-              // Determine quote character (" or ' or none)
-              char quote = svgContent[qStart];
-              size_t valStart, valEnd;
-              if (quote == '"' || quote == '\'') {
-                valStart = qStart + 1;
-                valEnd = svgContent.find(quote, valStart);
-                if (valEnd == std::string::npos) {
-                  scanPos = valStart;
-                  continue;
-                }
-              } else {
-                // No quote: value runs until whitespace or '>' or '/'
-                valStart = qStart;
-                valEnd = valStart;
-                while (
-                    valEnd < svgContent.size() && svgContent[valEnd] != ' ' &&
-                    svgContent[valEnd] != '\t' && svgContent[valEnd] != '>' &&
-                    svgContent[valEnd] != '/' && svgContent[valEnd] != '\n')
-                  ++valEnd;
-              }
-
-              std::string_view classVal(svgContent.data() + valStart,
-                                        valEnd - valStart);
-
-              // Check each injection rule
-              std::string prefixToInject;
-              for (auto &inj : injections) {
-                if (HasClassToken(classVal, inj.className)) {
-                  prefixToInject += inj.attrPrefix;
-                  inlinedCount++;
-                }
-              }
-
-              if (!prefixToInject.empty()) {
-                // Copy everything up to "class", inject prefix, then continue
-                result.append(svgContent, lastCopy, classPos - lastCopy);
-                result.append(prefixToInject);
-                // Copy the class attribute itself unchanged
-                size_t attrEnd =
-                    (quote == '"' || quote == '\'') ? valEnd + 1 : valEnd;
-                result.append(svgContent, classPos, attrEnd - classPos);
-                lastCopy = attrEnd;
-              }
-
-              scanPos = (quote == '"' || quote == '\'') ? valEnd + 1 : valEnd;
-            }
-
-            if (inlinedCount > 0) {
-              result.append(svgContent, lastCopy, svgContent.size() - lastCopy);
-              svgContent = std::move(result);
-            }
-          }
-
-          if (inlinedCount > 0) {
-            QV_LOG("SVG_Style", TraceLoggingString("Inlined", "Action"),
-                   TraceLoggingInt32(inlinedCount, "Count"));
-          }
-        }
-
-        // =========================================================
-        // PHASE 3: CURRENTCOLOR RESOLUTION (Fix Modern Icon Sets)
-        // =========================================================
-        // Direct2D SVG parser fails or renders transparent on CSS 'currentColor'.
-        // Modern icon libraries (e.g. Fluent UI system icons) use fill="currentColor".
-        // Replace with a concrete theme-aware contrast color.
-        {
-          auto CiFind = [](std::string_view haystack, std::string_view needle, size_t start = 0) -> size_t {
-            if (needle.empty() || haystack.size() < needle.size()) return std::string_view::npos;
-            for (size_t i = start; i + needle.size() <= haystack.size(); ++i) {
-              bool match = true;
-              for (size_t j = 0; j < needle.size(); ++j) {
-                if (::tolower(static_cast<unsigned char>(haystack[i + j])) != ::tolower(static_cast<unsigned char>(needle[j]))) {
-                  match = false;
-                  break;
-                }
-              }
-              if (match) return i;
-            }
-            return std::string_view::npos;
-          };
-
-          const bool isLight = IsLightThemeActive();
-          const std::string contrastReplacement = isLight ? "#212121" : "#F0F0F0";
-
-          auto replaceAllCi = [&](std::string &text, std::string_view from, std::string_view to) {
-            size_t pos = CiFind(text, from, 0);
-            if (pos == std::string_view::npos) return;
-            std::string rebuilt;
-            rebuilt.reserve(text.size());
-            size_t prev = 0;
-            while (pos != std::string_view::npos) {
-              rebuilt.append(text, prev, pos - prev);
-              rebuilt.append(to);
-              prev = pos + from.size();
-              pos = CiFind(text, from, prev);
-            }
-            rebuilt.append(text, prev, text.size() - prev);
-            text = std::move(rebuilt);
-          };
-
-          // 1. currentColor replacement (single linear pass)
-          replaceAllCi(svgContent, "currentColor", contrastReplacement);
-
-          // 2. Dark theme fill replacement for dark icon sets (#212121, #242424, etc.)
-          if (!isLight) {
-            constexpr std::string_view kDarkFills[] = { "#212121", "#242424", "#202020", "#1f1f1f" };
-            for (const auto& darkFill : kDarkFills) {
-              replaceAllCi(svgContent, darkFill, "#F0F0F0");
-            }
-          }
-        }
-
-        // Commit changes
-        fileData.assign(svgContent.begin(), svgContent.end());
-      }
-
-      // [D2D Native] Simplified Loading: Store XML only
-      // =========================================================
-      // No rendering here! We just pass the sanitized XML to UI thread.
-      // =========================================================
-
-      // 2. Parse Dimensions (Manual Search)
-      float svgW = 512.0f;
-      float svgH = 512.0f;
-
-      std::string svgContent(fileData.begin(), fileData.end());
-
-      {
-        float pw = 0, ph = 0;
-        std::string wStr = GetSvgRootAttrVal(svgContent, "width");
-        std::string hStr = GetSvgRootAttrVal(svgContent, "height");
-        const bool hasW = TryParseSvgLengthToDip(wStr, &pw);
-        const bool hasH = TryParseSvgLengthToDip(hStr, &ph);
-
-        if (hasW && hasH && pw > 0.0f && ph > 0.0f) {
-          svgW = pw;
-          svgH = ph;
-        } else {
-          std::string vbStr = GetSvgRootAttrVal(svgContent, "viewBox");
-          float vbW = 0.0f, vbH = 0.0f;
-          if (TryParseSvgViewBoxSize(vbStr, &vbW, &vbH)) {
-            svgW = vbW;
-            svgH = vbH;
-          }
-        }
-      }
-
-      if (svgW <= 0)
-        svgW = 512;
-      if (svgH <= 0)
-        svgH = 512;
-
-      // 3. Check for WebView2 DComp Composition (filters, SMIL/CSS animation, script)
-      if (QuickView::OffscreenWebView2::NeedsFallback(svgContent)) {
-          // Tag as SVG_WEBVIEW -- UI thread will route to WebContentHost DComp visual
-          outFrame->format = PixelFormat::SVG_WEBVIEW;
-          outFrame->width = (int)std::lround(svgW);
-          outFrame->height = (int)std::lround(svgH);
-          outFrame->stride = 0; // No pixels -- WebView2 renders via DComp composition
-          outFrame->pixels = nullptr;
-
-          outFrame->svg = std::make_unique<RawImageFrame::SvgData>();
-          outFrame->svg->xmlData.assign(svgContent.begin(), svgContent.end());
-          outFrame->svg->viewBoxW = svgW;
-          outFrame->svg->viewBoxH = svgH;
-
-          if (pLoaderName) *pLoaderName = L"SVG (WebView2 DComp)";
-          if (pMetadata) {
-              pMetadata->LoaderName = L"SVG (WebView2 DComp)";
-              pMetadata->Format = L"SVG";
-              pMetadata->FormatDetails = L"Complex Vector (DComp)";
-              pMetadata->Width = (UINT)svgW;
-              pMetadata->Height = (UINT)svgH;
-          }
-          outFrame->formatDetails = L"Complex SVG";
-          return S_OK;
-      }
-
-      // 4. Native Direct2D SVG Fast-Track
-      outFrame->format = PixelFormat::SVG_XML;
-      outFrame->width = (int)std::lround(svgW);
-      outFrame->height = (int)std::lround(svgH);
-      outFrame->stride = 0; // No pixels
-      outFrame->pixels = nullptr;
-
-      // Allocate SvgData
-      outFrame->svg = std::make_unique<RawImageFrame::SvgData>();
-      outFrame->svg->xmlData.assign(svgContent.begin(), svgContent.end());
-      outFrame->svg->viewBoxW = svgW;
-      outFrame->svg->viewBoxH = svgH;
-
-      if (pLoaderName)
-        *pLoaderName = L"SVG XML";
-      if (pMetadata) {
-        pMetadata->LoaderName = L"SVG XML";
-        pMetadata->Format =
-            L"SVG"; // [Fix] Transparency detection depends on this!
-        pMetadata->FormatDetails = L"Vector (Native)";
-        pMetadata->Width = (UINT)svgW;
-        pMetadata->Height = (UINT)svgH;
-      }
-      outFrame->formatDetails =
-          L"SVG"; // [Fix] Ensure frame carries this info too
-
-      return S_OK;
-    } // End if (isSvg)
   }
 
   // WebP/Wuffs/JXL Codecs handled recursively or by Unified Dispatch above.
@@ -18368,51 +14770,4 @@ void CImageLoader::PopulateFormatDetails(struct ImageMetadata *meta,
   // Anim
   if (isAnim)
     meta->FormatDetails += L" Anim";
-}
-// [v6.5 Recursor] Get Embedded Thumbnail/Preview dimensions for RAW files
-HRESULT CImageLoader::GetEmbeddedPreviewInfo(LPCWSTR filePath, int *width,
-                                             int *height) {
-  if (!filePath || !width || !height)
-    return E_INVALIDARG;
-  *width = 0;
-  *height = 0;
-
-  // Use LibRaw to extract thumbnail Dimensions FAST.
-  // Allocate LibRaw on heap to avoid ~750 KB stack frame overflow
-  std::unique_ptr<LibRaw> rawPtr(new (std::nothrow) LibRaw());
-  if (!rawPtr)
-    return E_OUTOFMEMORY;
-  LibRaw &RawProcessor = *rawPtr;
-
-#ifdef _WIN32
-  if (RawProcessor.open_file(filePath) != LIBRAW_SUCCESS)
-    return E_FAIL;
-#else
-  // Conversion helper (same as ReadMetadataLibRaw)
-  std::string pathUtf8;
-  {
-    int len =
-        WideCharToMultiByte(CP_UTF8, 0, filePath, -1, NULL, 0, NULL, NULL);
-    if (len > 0) {
-      pathUtf8.resize(len);
-      WideCharToMultiByte(CP_UTF8, 0, filePath, -1, &pathUtf8[0], len, NULL,
-                          NULL);
-      pathUtf8.pop_back();
-    }
-  }
-
-  if (RawProcessor.open_file(pathUtf8.c_str()) != LIBRAW_SUCCESS)
-    return E_FAIL;
-#endif
-
-  // Try unpack_thumb to get dimensions (unfortunately needed for some formats)
-  // Optimization: Check if sizes are already available in imgdata.thumbnail
-  // without unpack? Usually twidth/theight are 0 until unpack_thumb.
-  if (RawProcessor.unpack_thumb() != LIBRAW_SUCCESS)
-    return E_FAIL;
-
-  *width = RawProcessor.imgdata.thumbnail.twidth;
-  *height = RawProcessor.imgdata.thumbnail.theight;
-
-  return S_OK;
 }

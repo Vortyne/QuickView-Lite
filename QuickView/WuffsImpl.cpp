@@ -1433,7 +1433,8 @@ public:
             
             wuffs_base__flicks ticks = wuffs_base__frame_config__duration(&fc);
             meta.delayMs = (uint32_t)(ticks / (WUFFS_BASE__FLICKS_PER_SECOND / 1000));
-            if (meta.delayMs == 0) meta.delayMs = 100; // Fallback
+            // Browsers play GIF/APNG frames of 10 ms or less at 100 ms; many files rely on it.
+            if (meta.delayMs <= 10) meta.delayMs = 100;
             meta.disposal = nextDisposal;
             meta.rcLeft = bounds.min_incl_x;
             meta.rcTop = bounds.min_incl_y;
@@ -1556,7 +1557,7 @@ private:
         Rect lastRect;
     };
     
-    void BackgroundIndexer(std::stop_token st) {
+    void BackgroundIndexer(const std::stop_token& st) {
         __try {
             BackgroundIndexerInternal(st);
         }
@@ -1565,7 +1566,7 @@ private:
         }
     }
 
-    void BackgroundIndexerInternal(std::stop_token st) {
+    void BackgroundIndexerInternal(const std::stop_token& st) {
         if (!m_mappedFile || !m_mappedFile->IsValid()) return;
         const size_t fileSize = m_mappedFile->size();
         wuffs_gif__decoder bgGifDec;

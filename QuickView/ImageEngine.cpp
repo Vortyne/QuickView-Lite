@@ -1,12 +1,7 @@
 #include "ImageEngine.h"
-#include "QuickViewETW.h"
-static constexpr const char* CURRENT_MODULE = "ImageEngine";
-#include "DebugMetrics.h"
 #include "FileNavigator.h"
 #include "HeavyLanePool.h"  // [N+1] Include pool implementation
-#include "EditState.h"      // [v9.9] Access g_runtime.ForceRawDecode for dispatch decisions
 #include "TileManager.h"    // [Infinity Engine]
-#include "OffscreenWebView2.h"
 #include "AsyncJob.h"
 #include "SupportedExtensions.h"
 
@@ -56,8 +51,6 @@ ImageEngine::ImageEngine(CImageLoader* loader)
     m_tileManager = std::make_shared<QuickView::TileManager>();
 
     // Debug output
-    QV_LOG("Engine_Init",
-        TraceLoggingInt32(m_engineConfig.maxHeavyWorkers, "MaxWorkers"));
 }
 
 ImageEngine::~ImageEngine() {
@@ -74,12 +67,7 @@ void ImageEngine::SetWindow(HWND hwnd) {
 // ============================================================================
 
 bool QuantumArena::ShouldShrinkMemory() noexcept {
-    extern AppConfig g_config;
-    if (g_config.MemoryReclaimStrategy == 2) {
-        return true; // Always shrink (On-Demand)
-    } else if (g_config.MemoryReclaimStrategy == 1) {
-        return false; // Never shrink (Aggressive)
-    } else {
+    {
         // Smart mode: check physical RAM
         MEMORYSTATUSEX memInfo;
         memInfo.dwLength = sizeof(MEMORYSTATUSEX);
@@ -177,17 +165,12 @@ void ImageEngine::SetTargetColorPrimaries(QuickView::ColorPrimaries primaries) {
 // Request full resolution decode for current image (used by JXL serial pipeline)
 void ImageEngine::RequestFullDecode(const std::wstring& path, ImageID imageId, PaneSlot targetSlot, uint64_t generationId) {
     // Node B: Decoding Complete / Request Full Decode
-    QV_LOG("ImageEngine_FullDecode",
-        TraceLoggingInt32(g_debugMetrics.lastUploadChannel.load(), "LastUploadChannel"),
-        TraceLoggingInt32(g_debugMetrics.rawFrameUploadCount.load(), "RawUploadCount")
-    );
 
     if (path.empty()) return;
     if (!m_heavyPool) return;
     
     // Only proceed if this is still the current image
     if (imageId != m_currentImageIdBySlot[static_cast<int>(targetSlot)].load()) {
-        QV_LOG("Engine_FullDecode", TraceLoggingString("Cancelled ImageChanged", "Action"));
         return;
     }
     
@@ -195,7 +178,6 @@ void ImageEngine::RequestFullDecode(const std::wstring& path, ImageID imageId, P
     // The Base Layer is already loaded (Scaled). We do NOT want a Full Decode 
     // because it causes OOM/Seconds-long stall and logic issue.
     if (m_mmf && m_mmf->IsValid()) {
-        QV_LOG("Engine_FullDecode", TraceLoggingString("Skipped TitanActive", "Action"));
         return;
     }
 
@@ -205,9 +187,6 @@ void ImageEngine::RequestFullDecode(const std::wstring& path, ImageID imageId, P
     // It's safe to pass m_mmf (member) here.
     m_heavyPool->SubmitFullDecode(path, imageId, m_mmf, targetSlot, generationId);
     
-    QV_LOG("Engine_FullDecode",
-        TraceLoggingString("Requested", "Action"),
-        TraceLoggingUInt64((uint64_t)imageId, "ImageID"));
 }
 
 // [Phase 2] Dispatcher Implementation
@@ -284,13 +263,6 @@ bool ImageEngine::TryServeFromCache(
             const int cacheH = frameUsable ? cachedFrame->height : 0;
             InvalidateCache(path);
             cachedFrame.reset();
-            QV_LOG("Dispatch_JXLCache",
-                TraceLoggingString("Bypass", "Action"),
-                TraceLoggingInt32(cacheW, "CacheW"),
-                TraceLoggingInt32(cacheH, "CacheH"),
-                TraceLoggingInt32(refW, "MetaW"),
-                TraceLoggingInt32(refH, "MetaH"),
-                TraceLoggingBool(enableTitan, "Titan"));
             return false;
         }
     }
@@ -299,28 +271,6 @@ bool ImageEngine::TryServeFromCache(
     if (cachedFrame->format == QuickView::PixelFormat::SVG_WEBVIEW && !cachedFrame->IsWebView()) {
         InvalidateCache(path);
         return false;
-    }
-
-    // Same-process upgrade: old SVG_XML entries that now classify as animated/complex.
-    if (cachedFrame->format == QuickView::PixelFormat::SVG_XML &&
-        cachedFrame->svg && !cachedFrame->svg->xmlData.empty()) {
-        const auto& xml = cachedFrame->svg->xmlData;
-        if (QuickView::OffscreenWebView2::NeedsFallback(
-                std::string_view(reinterpret_cast<const char*>(xml.data()), xml.size()))) {
-            cachedFrame->format = QuickView::PixelFormat::SVG_WEBVIEW;
-            cachedFrame->formatDetails = L"Complex SVG";
-        }
-    }
-
-    // [v9.0] Smart RAW Quality Check
-    const std::wstring& formatStr = headerInfo ? headerInfo->format : cachedFrame->sourceFormat;
-    if (formatStr.contains(L"RAW")) {
-        const bool wantFull = m_config.ForceRawDecode;
-        const bool hasFull = (cachedFrame->quality == QuickView::DecodeQuality::Full);
-        if (wantFull && !hasFull) {
-            InvalidateCache(path);
-            return false;
-        }
     }
 
     if (!headerInfo) {
@@ -338,6 +288,7 @@ bool ImageEngine::TryServeFromCache(
         m_heavyPool->EnsureMasterWarmup(path, imageId, primaryMMF, targetSlot, generationId);
     }
 
+    const std::wstring& formatStr = headerInfo ? headerInfo->format : cachedFrame->sourceFormat;
     EngineEvent e;
     e.type = EventType::FullReady;
     e.filePath = path;
@@ -391,7 +342,7 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
     // reuses this single file open instead of opening the file 4-5 times.
     std::shared_ptr<QuickView::MappedFile> primaryMMF;
     const bool isVfsPath = (path.find(L'|') != std::wstring::npos);
-    if (!isVfsPath && !QuickView::IsRawPath(path)) {
+    if (!isVfsPath) {
         primaryMMF = std::make_shared<QuickView::MappedFile>(path);
         if (!primaryMMF->IsValid()) primaryMMF.reset();
     }
@@ -433,7 +384,7 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
     std::wstring fmtUpper = info.format;
     std::transform(fmtUpper.begin(), fmtUpper.end(), fmtUpper.begin(), ::toupper);
     
-    if (!primaryMMF && !isVfsPath && !QuickView::IsRawPath(path)) {
+    if (!primaryMMF && !isVfsPath) {
         primaryMMF = std::make_shared<QuickView::MappedFile>(path);
         if (!primaryMMF->IsValid()) primaryMMF.reset(); // Fallback if map fails
     }
@@ -467,11 +418,7 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
              m_mmf = primaryMMF;
              
              m_tileManager->InvalidateAll(); // Reset generation
-             QV_LOG("Dispatch_Titan",
-                 TraceLoggingString("Enabled", "Action"),
-                 TraceLoggingInt32(info.width, "Width"),
-                 TraceLoggingInt32(info.height, "Height"),
-                 TraceLoggingBool(m_mmf && m_mmf->IsValid(), "MMF_OK"));
+             ;
              
              // [Scientific 2.0] Enable Titan Mode - pool handles dynamic concurrency via Scout phase.
              // SetTitanMode(true) resets scout state, sets initial concurrency to 2, 
@@ -501,10 +448,6 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
     
     // [DEBUG] Log
     {
-        QV_LOG("Dispatch_Route",
-            TraceLoggingInt32(info.width, "Width"),
-            TraceLoggingInt32(info.height, "Height"),
-            TraceLoggingFloat64((double)(info.width * info.height) / 1000000.0, "Megapixels"));
     }
     
     // Update State for UI
@@ -521,38 +464,8 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
             m_pendingJxlHeavySlot = targetSlot;
             m_pendingJxlHeavyGenerationId = generationId;
         }
-        QV_LOG("Dispatch_Route", TraceLoggingString("Titan HeavyLane", "Action"));
         m_heavyPool->Submit(path, imageId, primaryMMF, targetSlot, generationId, true, allowFakeBase, info.width, info.height, parsedTitanFmt);
         return;
-    }
-    
-    // 2. Recursive RAW Check
-    // If it's a RAW file with an embedded thumb, check the preview resolution.
-    // "RAW" detection: check if string contains RAW or format check from loader
-    if (info.format.contains(L"RAW")) {
-        // [v9.9] If ForceRawDecode is enabled, RAW Full Decode is computationally intensive.
-        // Always route to HeavyLane to avoid blocking FastLane (UI thread responsiveness).
-        // [Fix] Use member config!
-        if (m_config.ForceRawDecode) {
-            // [Fix] Explicitly request Full Decode
-            // This ensures we bypass IDCT scaling and get the full sensor resolution
-            m_heavyPool->SubmitFullDecode(path, imageId, primaryMMF, targetSlot, generationId);
-            return; 
-        }
-        else if (info.hasEmbeddedThumb) {
-            int embW = 0, embH = 0;
-            // Call the new method [v6.5 Recursor]
-            if (SUCCEEDED(m_loader->GetEmbeddedPreviewInfo(path.c_str(), &embW, &embH))) {
-                uint64_t embPixels = (uint64_t)embW * embH;
-                // Threshold: 2.5 MP (Conservative)
-                // If embedded preview is huge, it will block FastLane. Force Heavy Lane.
-                if (embPixels > 2500000) { 
-                    QV_LOG("Dispatch_Route", TraceLoggingString("RAW EmbeddedPreview TooLarge", "Action"));
-                    // Override Classification: Treat as Heavy
-                    info.type = CImageLoader::ImageType::TypeB_Heavy; 
-                }
-            }
-        }
     }
     
     // 3. Classification Logic (Refined)
@@ -577,7 +490,6 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
                  useHeavy = false;
              } else {
                 // [v7.2 Fix] Large WebP -> Force Heavy Direct (non-Titan is full decode).
-                 QV_LOG("Dispatch_Route", TraceLoggingString("WebP Large HeavyDirect", "Action"));
                  m_heavyPool->Submit(path, imageId, primaryMMF, targetSlot, generationId, enableTitan, allowFakeBase, info.width, info.height, parsedTitanFmt);
                  return; 
              }
@@ -592,7 +504,6 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
         std::transform(fmtLower.begin(), fmtLower.end(), fmtLower.begin(), ::towlower);
         
         if (fmtLower == L"webp") {
-             QV_LOG("Dispatch_Route", TraceLoggingString("WebP Heavy HeavyDirect", "Action"));
              m_heavyPool->Submit(path, imageId, primaryMMF, targetSlot, generationId, enableTitan, allowFakeBase, info.width, info.height, parsedTitanFmt); // Base Layer Scaled
              return;
         }
@@ -618,7 +529,6 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
                        ((uint64_t)info.width * info.height < 2000000);
         
         if (isSmall) {
-            QV_LOG("Dispatch_Route", TraceLoggingString("JXL Small FastLane", "Action"));
             // FastLane will use target=0 if detected as small
             m_fastLane.Push(path, imageId, m_targetHdrHeadroomStops.load(std::memory_order_relaxed), targetSlot, generationId, primaryMMF);
         } 
@@ -626,7 +536,6 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
             if (enableTitan) {
                 // [v8.5] Hard Dispatch: Large JXL (>2MP or >3MB)
                 // Skip FastLane entirely. HeavyLane handles everything (Deep Cancel Relay).
-                QV_LOG("Dispatch_Route", TraceLoggingString("JXL Titan HeavyDirect", "Action"));
                 
                 // [Fix] Stage 2 Trigger explicitly needs these to be set for the pending heavy decode
                 if (targetSlot == PaneSlot::Primary) {
@@ -640,7 +549,6 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
             } else {
                 // [v3.2.5 Restore] Ordinary non-Titan large images, run FullDecode directly like the old version
                 // Eliminates 300ms latency, fastest speed, and naturally shows the embedded preview from the decoder!
-                QV_LOG("Dispatch_Route", TraceLoggingString("JXL Large HeavyFullDecode", "Action"));
                 m_heavyPool->SubmitFullDecode(path, imageId, primaryMMF, targetSlot, generationId);
             }
         }
@@ -689,10 +597,8 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
         }
 
         if (isSmall) {
-            QV_LOG("Dispatch_Route", TraceLoggingString("FormatSmall FastLane", "Action"));
             m_fastLane.Push(path, imageId, m_targetHdrHeadroomStops.load(std::memory_order_relaxed), targetSlot, generationId, primaryMMF);
         } else {
-            QV_LOG("Dispatch_Route", TraceLoggingString("FormatLarge HeavyLane", "Action"));
             m_heavyPool->Submit(path, imageId, primaryMMF, targetSlot, generationId, enableTitan, allowFakeBase, info.width, info.height, parsedTitanFmt);
         }
         return;
@@ -700,14 +606,12 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
 
     // 7. Standard Routing
     if (useHeavy) {
-        QV_LOG("Dispatch_Route", TraceLoggingString("HeavyLane", "Action"));
         m_heavyPool->Submit(path, imageId, primaryMMF, targetSlot, generationId, enableTitan, allowFakeBase, info.width, info.height, parsedTitanFmt);
     }
     if (useFastLane) {
         // Avoid parallel duplicate work if Heavy is already taking it?
         // Logic: TypeA -> FastLane only. TypeB -> Heavy only.
         // Unknown type -> Parallel (Both).
-        QV_LOG("Dispatch_Route", TraceLoggingString("FastLane", "Action"));
         m_fastLane.Push(path, imageId, m_targetHdrHeadroomStops.load(std::memory_order_relaxed), targetSlot, generationId, primaryMMF);
     }
 }
@@ -819,7 +723,6 @@ std::vector<EngineEvent> ImageEngine::PollState() {
 
                 // [JXL Serial] Trigger Stage 2 IMMEDIATELY for JXL (No 300ms wait)
                 if (m_pendingJxlHeavyId == e.imageId && m_pendingJxlHeavyId != 0) {
-                     QV_LOG("PollState_Route", TraceLoggingString("JXL PreviewReady HeavyImmediate", "Action"));
                      RequestFullDecode(m_pendingJxlHeavyPath, m_pendingJxlHeavyId, m_pendingJxlHeavySlot, m_pendingJxlHeavyGenerationId);
                      m_stage2Requested = true; 
                      m_pendingJxlHeavyId = 0; 
@@ -834,7 +737,6 @@ std::vector<EngineEvent> ImageEngine::PollState() {
 
                 // [JXL Scene C] FastLane Aborted (Modular?) -> Trigger Heavy Immediately
                 if (m_pendingJxlHeavyId == e.imageId && m_pendingJxlHeavyId != 0) {
-                     QV_LOG("PollState_Route", TraceLoggingString("FastLane Failed HeavyImmediate", "Action"));
                      RequestFullDecode(m_pendingJxlHeavyPath, m_pendingJxlHeavyId, m_pendingJxlHeavySlot, m_pendingJxlHeavyGenerationId);
                      m_stage2Requested = true; // Mark as requested
                      m_pendingJxlHeavyId = 0;  // Consumed
@@ -853,8 +755,6 @@ std::vector<EngineEvent> ImageEngine::PollState() {
              bool isHevcDependent = (formatUpper == L"HEIC" || formatUpper == L"HEIF" || formatUpper == L"AVIF");
              
              if (isHevcDependent && CImageLoader::ImageMetadata::IsWicCodecMissing(e.hr)) {
-                  QV_LOG("Engine_CodecMissing",
-                      TraceLoggingUInt32((uint32_t)e.hr, "HR"));
                   PostMessage(m_hwnd, WM_APP + 99, 0, 0);
              }
              std::lock_guard lock(m_pendingMutex);
@@ -934,7 +834,6 @@ std::vector<EngineEvent> ImageEngine::PollState() {
                     std::chrono::steady_clock::now() - m_startupIdleBegin).count();
                 if (elapsed >= 500) {
                     m_startupPrefetchAllowed = true;
-                    QV_LOG("Startup_Idle", TraceLoggingString("PrefetchEnabled", "Action"), TraceLoggingInt32(500, "ThresholdMs"));
                 }
             }
         } else {
@@ -1217,8 +1116,6 @@ void ImageEngine::FastLane::Push(const std::wstring& path, ImageID id, float tar
     
     // [DEBUG] Log Push notification
     {
-        QV_LOG("FastLane_Push",
-            TraceLoggingInt32((int)m_queue.size(), "QueueSize"));
     }
 
     // [Phase 10] Reset timer logic
@@ -1258,7 +1155,6 @@ int ImageEngine::FastLane::GetResultsSize() const {
 }
 
 void ImageEngine::FastLane::QueueWorker() {
-    QV_LOG("FastLane_Lifecycle", TraceLoggingString("WorkerStarted", "Action"));
 
     while (!m_stopSignal) {
         FastLaneCommand cmd;
@@ -1280,7 +1176,7 @@ void ImageEngine::FastLane::QueueWorker() {
             
             m_isWorking = true; // [HUD V4] Active
             
-            QV_LOG("FastLane_Process", TraceLoggingString("Start", "Action"));
+            ;
 
             // --- Work Stage (Unified RawImageFrame Architecture) ---
             auto start = std::chrono::high_resolution_clock::now();
@@ -1425,8 +1321,8 @@ void ImageEngine::FastLane::QueueWorker() {
                 // Signal main thread
                 m_parent->QueueEvent(EngineEvent{}); // Dummy event, just for notification
                 
-                if (isClear) QV_LOG("FastLane_Output", TraceLoggingString("FullReady", "Action"));
-                else QV_LOG("FastLane_Output", TraceLoggingString("PreviewReady", "Action"), TraceLoggingInt32(targetW, "TargetW"), TraceLoggingInt32(rawFrame.width, "RawW"));
+                if (isClear) ;
+                else ;
                 
                 // [v3.1] If Fast Pass produced clear image for the active image, cancel Heavy Lane for this slot only
                 if (isClear && cmd.id == m_parent->GetCurrentImageId(cmd.targetSlot)) {
@@ -1463,7 +1359,6 @@ void ImageEngine::FastLane::QueueWorker() {
 
         }
     }
-    QV_LOG("FastLane_Lifecycle", TraceLoggingString("WorkerExiting", "Action"));
 }
 
 void ImageEngine::SetPrefetchPolicy(const PrefetchPolicy& policy) {
@@ -1472,7 +1367,6 @@ void ImageEngine::SetPrefetchPolicy(const PrefetchPolicy& policy) {
 
 void ImageEngine::TriggerPendingJxlHeavy() {
     if (!m_pendingJxlHeavyPath.empty() && m_pendingJxlHeavyId != 0) {
-        QV_LOG("PollState_Route", TraceLoggingString("JXL Sequential TriggerHeavy", "Action"));
         m_heavyPool->Submit(m_pendingJxlHeavyPath, m_pendingJxlHeavyId, nullptr, m_pendingJxlHeavySlot, m_pendingJxlHeavyGenerationId);
         m_pendingJxlHeavyPath.clear();
         m_pendingJxlHeavyId = 0;
@@ -1541,9 +1435,6 @@ void ImageEngine::UpdateView(int currentIndex, QuickView::BrowseDirection dir) {
                  (dir == QuickView::BrowseDirection::BACKWARD) ? -1 : 0;
     m_lastDirectionInt.store(dirInt);
     
-    QV_LOG("Engine_UpdateView",
-        TraceLoggingInt32(currentIndex, "Index"),
-        TraceLoggingInt32(dirInt, "Direction"));
 
     // Keep cached boot/current frame's sourceIndex in sync with resolved navigator index
     if (!m_currentNavPath.empty() && currentIndex >= 0) {
@@ -1627,7 +1518,7 @@ void ImageEngine::ScheduleJob(int index, QuickView::Priority pri) {
     // 6. Peek small header first; defer whole-file MappedFile creation until we confirm the job
     // will actually be dispatched (avoids mapping skipped Titan / OverCache / busy prefetch files).
     auto ensureMapped = [&]() -> std::shared_ptr<QuickView::MappedFile> {
-        if (path.find(L'|') == std::wstring::npos && !QuickView::IsRawPath(path)) {
+        if (path.find(L'|') == std::wstring::npos) {
             auto mmf = std::make_shared<QuickView::MappedFile>(path);
             if (mmf->IsValid()) return mmf;
         }
@@ -1661,7 +1552,6 @@ void ImageEngine::ScheduleJob(int index, QuickView::Priority pri) {
          ((info.width <= 0 || info.height <= 0) && fileSize >= (32ull * 1024ull * 1024ull)));
 
     if (pri != QuickView::Priority::Critical && isTitanCandidate) {
-        QV_LOG("Engine_Trace", TraceLoggingString("NonTitan Skip", "Action"));
         return;
     }
 
@@ -1669,10 +1559,6 @@ void ImageEngine::ScheduleJob(int index, QuickView::Priority pri) {
          uint64_t predictedSize = (uint64_t)info.width * info.height * 4;
          // Allow a 10% margin just in case, but strictly reject if it consumes > 90% of ENTIRE cache
          if (predictedSize > m_prefetchPolicy.maxCacheMemory) {
-              QV_LOG("Prefetch_Skip",
-                  TraceLoggingString("OverCacheCap", "Action"),
-                  TraceLoggingFloat64(predictedSize / 1048576.0, "PredictedMB"),
-                  TraceLoggingFloat64(m_prefetchPolicy.maxCacheMemory / 1048576.0, "CacheCapMB"));
               return;
          }
     }
@@ -1906,7 +1792,6 @@ void ImageEngine::RequestFullMetadata() {
                      tempLoader.Initialize(pFactory.Get());
                      factoryOk = true;
                  } else {
-                     QV_LOG("Engine_AsyncMeta", TraceLoggingString("WIC Factory Failed", "Action"));
                  }
             }
             

@@ -3,8 +3,6 @@
 #include <span>
 #include <d2d1_3.h>
 
-struct AppConfig;
-
 namespace QuickView::UI::Theme {
 
 /// Windows AccentPalette 7-step shade family (Index 0..6 from AccentPalette registry binary).
@@ -81,62 +79,16 @@ D2D1_COLOR_F ClampCustomAccentText(D2D1_COLOR_F accent, bool isLight) noexcept;
 /// Resolve a complete ThemePalette deterministically from inputs.
 ThemePalette ResolveThemePalette(const ThemeResolveInput& input) noexcept;
 
-/// Migrate legacy ThemeMode=3 (Custom), legacy Classic AccentMode=1, and uninitialized AccentMode (-1) safely.
-/// accentSchemaVersion < 2 indicates legacy 3-state AccentMode (0=System, 1=Classic->System, 2=Custom->1).
-void MigrateLegacyThemeConfig(
-    int& themeMode,
-    int& accentMode,
-    int accentSchemaVersion,
-    int glassTintProfile,
-    float glassCustomTintR,
-    float glassCustomTintG,
-    float glassCustomTintB,
-    float customTextR,
-    float customTextG,
-    float customTextB,
-    float customAccentR,
-    float customAccentG,
-    float customAccentB) noexcept;
-
-/// Read HKCU\...\Explorer\Accent\AccentPalette (fallback to DWM\AccentColor) directly from registry.
-SystemAccentPalette ReadSystemAccentPaletteFromRegistry() noexcept;
-
-/// Read HKCU\...\Themes\Personalize\AppsUseLightTheme directly from registry.
-bool ReadSystemAppsUseLightThemeFromRegistry(bool defaultValue = false) noexcept;
-
-/// Read HKCU\...\DWM\ColorPrevalence ("Show accent color on title bars and window borders").
-bool ReadSystemDwmColorPrevalenceFromRegistry(bool defaultValue = false) noexcept;
-
-/// Refresh the process-wide cached ThemePalette from registry + AppConfig.
-/// Call on startup, config changes, WM_SETTINGCHANGE("ImmersiveColorSet"), and WM_DWMCOLORIZATIONCOLORCHANGED.
-void RefreshThemePalette(const AppConfig& config) noexcept;
+/// Select the dark or light theme (from the INI file) and rebuild the cached palette.
+void SetTheme(bool light) noexcept;
 
 /// Zero-overhead read access to the cached ThemePalette on the UI thread.
 const ThemePalette& GetThemePalette() noexcept;
 
-/// Returns cached OS light theme flag updated by RefreshThemePalette.
-bool IsSystemLightThemeCached() noexcept;
+/// True when the light theme is selected.
+bool ResolveEffectiveLightTheme() noexcept;
 
-/// Returns cached OS DWM ColorPrevalence flag updated by RefreshThemePalette.
-bool IsSystemColorPrevalenceCached() noexcept;
-
-/// Returns effective light theme state for the current AppConfig using cached OS state when ThemeMode == 0.
-bool ResolveEffectiveLightTheme(const AppConfig& config) noexcept;
-
-/// Resolve Win32 COLORREF (0x00BBGGRR), DWMWA_COLOR_DEFAULT (0xFFFFFFFF), or DWMWA_COLOR_NONE (0xFFFFFFFE).
-uint32_t ResolveWindowBorderColorRef(
-    const ThemePalette& palette,
-    int windowBorderAccentMode,
-    bool osColorPrevalence,
-    bool isActiveWindow,
-    bool isFullScreen,
-    bool isSpotlightSlideshow) noexcept;
-
-/// Resolve effective Win11 DWM border attribute color from current config and cached palette.
-uint32_t ResolveEffectiveWindowBorderColor(
-    const AppConfig& config,
-    bool isActiveWindow,
-    bool isFullScreen,
-    bool isSpotlightSlideshow) noexcept;
+/// Win11 DWM border attribute: system default, or none in fullscreen.
+uint32_t ResolveEffectiveWindowBorderColor(bool isFullScreen) noexcept;
 
 } // namespace QuickView::UI::Theme
