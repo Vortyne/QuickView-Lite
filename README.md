@@ -1,5 +1,7 @@
 # QuickView Lite
 
+Very basic version of Quickview with most features removed. Just for basic viewing of images. Designed to be used with Keyboard + Mouse.
+
 A stripped-down, fast image viewer for Windows 10/11 (x64), built from
 [QuickView](https://github.com/justnullname/QuickView). It keeps QuickView's
 decode engine (tiled loading for huge images, prefetching, the separate decode
