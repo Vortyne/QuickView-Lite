@@ -6,11 +6,9 @@
 #include <propkey.h>
 #include <wrl/client.h>
 
-extern AppConfig g_config;
 
 // [Directory Watcher] Custom window message posted when background scan completes
 // defined in header: constexpr UINT WM_NAVIGATOR_DIR_CHANGED = WM_APP + 50;
-constexpr WPARAM NAVIGATOR_EXPLORER_REFRESH = 1;
 
 static bool PathsEqualCi(const std::wstring& a, const std::wstring& b) {
     return !a.empty() && !b.empty() && _wcsicmp(a.c_str(), b.c_str()) == 0;
@@ -206,77 +204,7 @@ struct ExplorerFolderView {
     }
 };
 
-static std::wstring UniqueRenderedSibling(const std::wstring& rawPath) {
-    if (!QuickView::IsRawPath(rawPath)) return {};
-    const std::wstring_view stemPath = QuickView::PathWithoutExtensionView(rawPath);
-    std::wstring found;
-    int count = 0;
-    for (const auto ext : QuickView::RENDERED_PAIR_EXTENSIONS) {
-        std::wstring cand;
-        cand.reserve(stemPath.size() + ext.size());
-        cand.append(stemPath);
-        cand.append(ext);
-        if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            ++count;
-            found = std::move(cand);
-        }
-    }
-    return (count == 1) ? found : std::wstring{};
-}
-
-// Single-syscall directory lookup for a unique paired RAW sibling matching a rendered image
-static std::wstring UniqueRawSibling(const std::wstring& renderedPath, uintmax_t* outRawSize = nullptr) {
-    if (!QuickView::IsRenderedPairExtension(QuickView::ExtensionOf(renderedPath))) return {};
-    const std::wstring_view targetStem = QuickView::StemView(renderedPath);
-    if (targetStem.empty()) return {};
-
-    const std::wstring_view dir = QuickView::ParentPathView(renderedPath);
-    std::wstring dirPrefix(dir);
-    if (!dirPrefix.empty() && dirPrefix.back() != L'\\' && dirPrefix.back() != L'/') {
-        dirPrefix.push_back(L'\\');
-    }
-
-    std::wstring pattern;
-    pattern.reserve(dirPrefix.size() + targetStem.size() + 2);
-    pattern.append(dirPrefix);
-    pattern.append(targetStem);
-    pattern.append(L".*");
-    WIN32_FIND_DATAW ffd{};
-    HANDLE hFind = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &ffd, FindExSearchNameMatch, nullptr, 0);
-    if (hFind == INVALID_HANDLE_VALUE) return {};
-
-    std::wstring found;
-    uintmax_t foundSize = 0;
-    int count = 0;
-    do {
-        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        const std::wstring_view fname(ffd.cFileName);
-        const std::wstring_view ext = QuickView::ExtensionOf(fname);
-        if (!QuickView::IsRawExtension(ext)) continue;
-
-        // Verify exact stem match to guard against 8.3 short-name matches
-        const size_t stemLen = fname.size() - ext.size();
-        if (stemLen != targetStem.size() || _wcsnicmp(fname.data(), targetStem.data(), stemLen) != 0) continue;
-
-        ++count;
-        if (count > 1) break;
-        found = dirPrefix;
-        found.append(fname);
-        foundSize = (static_cast<uintmax_t>(ffd.nFileSizeHigh) << 32) | ffd.nFileSizeLow;
-    } while (FindNextFileW(hFind, &ffd));
-    FindClose(hFind);
-
-    if (count != 1) return {};
-    if (outRawSize) *outRawSize = foundSize;
-    return found;
-}
-
-static bool PathIsSameShot(const std::wstring& a, const std::wstring& b) {
-    if (PathsEqualCi(a, b)) return true;
-    if (a.empty() || b.empty()) return false;
-    return PathsEqualCi(UniqueRenderedSibling(a), b)
-        || PathsEqualCi(a, UniqueRenderedSibling(b));
-}
+static bool PathIsSameShot(const std::wstring& a, const std::wstring& b) { return PathsEqualCi(a, b); }
 
 static int LocatePathInView(const ExplorerFolderView& view, const std::wstring& path, bool allowWalk) {
     if (path.empty() || !view.view) return -1;
@@ -337,32 +265,27 @@ static bool ProbeExplorerView(const std::wstring& dir, const std::wstring& opene
 void FileNavigator::Initialize(const std::wstring& currentPath, HWND hwnd, bool deferFolderScan) {
     if (hwnd) m_hwnd = hwnd;
 
-    std::wstring archivePart;
-    size_t vfsIndex = (size_t)-1;
-    bool isVfsInput = ParseVirtualPath(currentPath, archivePart, vfsIndex);
-
-    const std::wstring& targetPathStr = isVfsInput ? archivePart : currentPath;
-    const DWORD targetAttrs = GetFileAttributesW(targetPathStr.c_str());
+    const DWORD targetAttrs = GetFileAttributesW(currentPath.c_str());
     if (targetAttrs == INVALID_FILE_ATTRIBUTES) return;
-
     const bool isDirectory = (targetAttrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (!isDirectory) {
+        std::lock_guard<std::mutex> lock(m_keepPathMutex);
+        m_keepPath = currentPath;
+    }
 
-    // If a directory is passed in, scan it directly. Otherwise scan the parent directory.
-    const std::wstring dirStr = isDirectory ? targetPathStr : std::wstring(QuickView::ParentPathView(targetPathStr));
+    // A directory is scanned directly; a file scans its parent directory.
+    const std::wstring dirStr = isDirectory ? currentPath : std::wstring(QuickView::ParentPathView(currentPath));
     if (dirStr.empty()) return;
-
-    const bool isArchive = !isDirectory && QuickView::IsArchiveExtension(QuickView::ExtensionOf(targetPathStr));
-    const bool isDocument = !isDirectory && QuickView::IsDocumentExtension(QuickView::ExtensionOf(targetPathStr));
 
     // Same folder, scan already running or finished: retarget without
     // tearing down the watcher (opening another file in a 40k folder).
-    if (deferFolderScan && hwnd && !isDirectory && !isArchive && !isVfsInput
+    if (deferFolderScan && hwnd && !isDirectory
         && m_watcherThread.joinable()
         && !m_watchedDir.empty() && _wcsicmp(dirStr.c_str(), m_watchedDir.c_str()) == 0) {
-        if (TrySelectExisting(targetPathStr)) return;
+        if (TrySelectExisting(currentPath)) return;
         if (!m_playlistReady) {
-            SeedOpenedFile(targetPathStr);
-            if (g_runtime.SortOrder == 0 && TryBindExplorer(dirStr, CurrentVisiblePath())) {
+            SeedOpenedFile(currentPath);
+            if (TryBindExplorer(dirStr, CurrentVisiblePath())) {
                 m_needInitialScan = false;
             } else {
                 ClearExplorerCursor();
@@ -372,266 +295,65 @@ void FileNavigator::Initialize(const std::wstring& currentPath, HWND hwnd, bool 
         }
     }
 
-    // Stop existing watcher and pair verification before mutating state
-    StopPairVerification();
     StopDirectoryWatcher();
     m_bootDeferredHydration = false;
-
-    // VFS State Teardown
-    m_archive.reset();
-    m_archivePath.clear();
-    m_bookModeActive = false;
-    m_savedFromArchive = false;
-    m_documentOnlyScan = false;
-    m_bookHostPath.clear();
-    m_savedFolderFiles.clear();
-    m_savedFolderSizes.clear();
-    m_savedFolderIds.clear();
-    m_savedFolderPairedRaws.clear();
-    m_savedFolderIndex = -1;
-    m_savedWatchedDir.clear();
 
     m_files.clear();
     m_sizes.clear();
     m_ids.clear();
-    m_pairedRaws.clear();
     m_currentIndex = -1;
     m_playlistReady = false;
     ClearExplorerCursor();
 
-    // [RAW+JPEG Pairing] Verification results belong to one folder
-    {
-        if (_wcsicmp(dirStr.c_str(), m_verifyDir.c_str()) != 0) {
-            std::lock_guard<std::mutex> lock(m_verifyMutex);
-            m_verifyDone.clear();
-            m_verifyUnpaired.clear();
-            m_verifyDir = dirStr;
-        }
-    }
-
-    if (isArchive) {
-        // Load from Archive VFS
-        m_archivePath = targetPathStr;
-        m_bookModeActive = true;
-        m_bookHostPath = targetPathStr;
-        const std::wstring_view archExt = QuickView::ExtensionOf(targetPathStr);
-        if (QuickView::ExtEqualsIgnoreCase(archExt, L".cbr") || QuickView::ExtEqualsIgnoreCase(archExt, L".rar")) {
-            m_archive = std::make_unique<QuickView::RarArchive>(m_archivePath);
-        } else {
-            m_archive = std::make_unique<QuickView::ZipArchive>(m_archivePath);
-        }
-
-        if (m_archive && m_archive->IsValid()) {
-            size_t numEntries = m_archive->GetEntryCount();
-            for (size_t i = 0; i < numEntries; ++i) {
-                const QuickView::ArchiveEntry& entry = m_archive->GetEntry(i);
-                // Zero-allocation extension check using string_view
-                std::string_view nameView = m_archive->GetEntryNameView(i);
-                
-                size_t lastDot = nameView.find_last_of('.');
-                if (lastDot != std::string_view::npos) {
-                    std::string_view extUtf8 = nameView.substr(lastDot);
-                    
-                    // Fast ASCII to wide lower-case conversion for extension
-                    std::wstring ext;
-                    ext.reserve(extUtf8.length());
-                    for (char c : extUtf8) {
-                        ext.push_back(std::towlower((wchar_t)(uint8_t)c));
-                    }
-
-                    for (const auto& supp : QuickView::SUPPORTED_EXTENSIONS) {
-                        if (ext == supp) {
-                            // Full conversion only for supported image types
-                            std::wstring name = m_archive->GetEntryName(i);
-                            std::wstring virtualPath = m_archivePath + L"|" + std::to_wstring(i) + L"|" + name;
-                            m_files.push_back(virtualPath);
-                            m_sizes.push_back(entry.uncompSize);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    } else if (isDocument) {
-        // Explicit document open (.pdf/.ai): never mix into normal image folder scans
-        SeedOpenedFile(targetPathStr);
-        m_playlistReady = true;
-        m_documentOnlyScan = false;
-        m_savedFromArchive = false;
-        m_bookHostPath = targetPathStr;
-        return;
-    } else if (deferFolderScan && hwnd && !isDirectory) {
+    if (deferFolderScan && hwnd && !isDirectory) {
         SeedOpenedFile(currentPath);
-        // Never block the UI thread on cross-process Explorer COM RPC; WatcherThreadProc handles both Explorer probe and fallback scan
+        // Never block the UI thread on cross-process Explorer COM RPC; the
+        // watcher thread does the Explorer probe and the fallback scan.
         m_initialBindPath = CurrentVisiblePath();
-        m_needExplorerBind = (g_runtime.SortOrder == 0);
-        m_needInitialScan = !m_needExplorerBind.load();
+        m_needExplorerBind = true;
+        m_needInitialScan = false;
         StartDirectoryWatcher(dirStr);
-        StartPairVerification();
         return;
     }
 
     std::vector<SortEntry> entries;
-    if (isArchive) {
-        entries.reserve(m_files.size());
-        const uint64_t archiveTime = QuickView::QueryFileLastWriteTicks(targetPathStr.c_str());
-        for (size_t i = 0; i < m_files.size(); ++i) {
-            SortEntry e;
-            e.p = m_files[i];
-            e.s = m_sizes[i];
-            e.m = archiveTime;
-            const std::wstring_view ext = QuickView::ExtensionOf(e.p);
-            e.t.reserve(ext.size());
-            for (wchar_t c : ext) {
-                e.t.push_back(QuickView::ToLowerAscii(c));
-            }
-            entries.push_back(std::move(e));
-        }
-    } else if (!CollectFolderEntries(dirStr, entries)) {
-        return;
-    }
+    if (!CollectFolderEntries(dirStr, entries)) return;
+    SortEntries(entries, 0, false, dirStr);
 
-    int sortOrder = g_runtime.SortOrder;
-    bool sortDesc = g_runtime.SortDescending;
-
-    if (m_archive && m_archive->IsValid() && g_config.SortArchivesByNameAscending) {
-        sortOrder = 1;      // Force sort by Name
-        sortDesc = false;   // Force Ascending
-    } else if (sortOrder == 0 && !isArchive) {
-        int mapped = 1;
-        bool mappedDesc = sortDesc;
-        if (ResolveExplorerSortColumn(dirStr, mapped, mappedDesc)) {
-            sortOrder = mapped;
-            sortDesc = mappedDesc;
-        } else {
-            sortOrder = 1;
-        }
-    }
-
-    if (sortOrder == 3 && !isArchive) {
-        for (auto& e : entries) {
-            FILE* fp = nullptr;
-            _wfopen_s(&fp, e.p.c_str(), L"rb");
-            if (!fp) continue;
-            unsigned char buf[65536];
-            size_t bytes = fread(buf, 1, sizeof(buf), fp);
-            fclose(fp);
-            if (bytes == 0) continue;
-            easyexif::EXIFInfo info;
-            if (info.parseFrom(buf, (unsigned)bytes) == PARSE_EXIF_SUCCESS) {
-                e.exifDate = info.DateTimeOriginal;
-            }
-        }
-    }
-
-    SortEntries(entries, sortOrder, sortDesc);
-
-    // [RAW+JPEG Pairing] Fold same-name RAW + rendered pairs (real folders
-    // only; archives are never paired)
-    m_pairedRaws.clear();
-    if (g_config.PairRawJpeg && !m_archive) {
-        std::unordered_set<ImageID> skip;
-        {
-            std::lock_guard<std::mutex> lock(m_verifyMutex);
-            skip = m_verifyUnpaired;
-        }
-        ApplyRawJpegPairing(entries, m_pairedRaws, skip.empty() ? nullptr : &skip);
-    }
-
-    // Write back
-    m_files.clear();
-    m_sizes.clear();
-    for(const auto& e : entries) {
+    for (const auto& e : entries) {
         m_files.push_back(e.p);
         m_sizes.push_back(e.s);
-    }
-    
-    // [ImageID] Compute stable hash IDs for all files
-    m_ids.clear();
-    m_ids.reserve(m_files.size());
-    for (const auto& f : m_files) {
-        m_ids.push_back(ComputePathHash(f));
+        m_ids.push_back(ComputePathHash(e.p));
     }
 
-
-    // Find current index
     if (!isDirectory) {
-        const std::wstring& currentFull = currentPath;
-
-        // Fix initial page load for Archive VFS
-        if (m_archive && m_archive->IsValid() && !isVfsInput && currentFull == m_archivePath) {
-            if (!m_files.empty()) {
-                m_currentIndex = 0; // Default to first page in archive
-            }
-        } else {
-            for (size_t i = 0; i < m_files.size(); ++i) {
-                if (_wcsicmp(m_files[i].c_str(), currentFull.c_str()) == 0) {
-                    m_currentIndex = (int)i;
-                    break;
-                }
-            }
-
-            // [RAW+JPEG Pairing] The opened file may be a RAW folded behind
-            // its rendered sibling -- land on the pair instead.
-            if (m_currentIndex < 0 && !m_pairedRaws.empty()) {
-                for (const auto& [renderedId, raw] : m_pairedRaws) {
-                    if (_wcsicmp(raw.path.c_str(), currentFull.c_str()) == 0) {
-                        for (size_t i = 0; i < m_ids.size(); ++i) {
-                            if (m_ids[i] == renderedId) {
-                                m_currentIndex = (int)i;
-                                break;
-                            }
-                        }
-                        break;
-                    }
-                }
+        for (size_t i = 0; i < m_files.size(); ++i) {
+            if (_wcsicmp(m_files[i].c_str(), currentPath.c_str()) == 0) {
+                m_currentIndex = (int)i;
+                break;
             }
         }
     }
 
     m_playlistReady = true;
     m_needInitialScan = false;
-
-    // [Directory Watcher] Start monitoring for non-VFS real directories
-    if (!m_archive && m_hwnd) {
-        if (!dirStr.empty()) {
-            StartDirectoryWatcher(dirStr);
-        }
-    }
-
-    // [RAW+JPEG Pairing] Kick off capture-time verification for fresh pairs
-    StartPairVerification();
+    if (m_hwnd) StartDirectoryWatcher(dirStr);
 }
 
 void FileNavigator::InitializeForBoot(const std::wstring& currentPath, HWND hwnd) {
     if (hwnd) m_hwnd = hwnd;
 
-    std::wstring archivePart;
-    size_t vfsIndex = (size_t)-1;
-    bool isVfsInput = ParseVirtualPath(currentPath, archivePart, vfsIndex);
-
-    const std::wstring& targetPathStr = isVfsInput ? archivePart : currentPath;
-    const DWORD targetAttrs = GetFileAttributesW(targetPathStr.c_str());
+    const DWORD targetAttrs = GetFileAttributesW(currentPath.c_str());
     if (targetAttrs == INVALID_FILE_ATTRIBUTES || (targetAttrs & FILE_ATTRIBUTE_DIRECTORY) != 0) return;
 
-    const std::wstring dirStr(QuickView::ParentPathView(targetPathStr));
+    const std::wstring dirStr(QuickView::ParentPathView(currentPath));
     if (dirStr.empty()) return;
 
-    if (QuickView::IsArchiveExtension(QuickView::ExtensionOf(targetPathStr)) ||
-        QuickView::IsDocumentExtension(QuickView::ExtensionOf(targetPathStr))) {
-        Initialize(currentPath, hwnd, false);
-        return;
-    }
-
-    StopPairVerification();
     StopDirectoryWatcher();
 
-    m_archive.reset();
-    m_archivePath.clear();
     m_files.clear();
     m_sizes.clear();
     m_ids.clear();
-    m_pairedRaws.clear();
     m_currentIndex = -1;
     m_playlistReady = false;
     ClearExplorerCursor();
@@ -650,221 +372,72 @@ void FileNavigator::HydrateBootNavigator() {
 
     if (m_watchedDir.empty()) return;
 
-    // Dispatch Explorer binding & fallback directory scan strictly on the background STA watcher thread
+    // Explorer binding & fallback directory scan run on the background STA watcher thread
     m_initialBindPath = CurrentVisiblePath();
-    m_needExplorerBind = (g_runtime.SortOrder == 0);
-    m_needInitialScan = !m_needExplorerBind.load();
+    m_needExplorerBind = true;
+    m_needInitialScan = false;
     StartDirectoryWatcher(m_watchedDir);
-    StartPairVerification();
 }
 
-std::wstring FileNavigator::Next(bool /*unused*/) {
-    if (m_bootDeferredHydration) {
-        HydrateBootNavigator();
+// Step through the live Explorer view when one shows this folder. Returns
+// true when Explorer handled the step (outPath may be empty at a dead end).
+bool FileNavigator::TryExplorerStep(int dir, std::wstring& outPath) {
+    if (m_watchedDir.empty()) return false;
+    bool needMaterializeFallback = false;
+    {
+        ScopedExplorerComGuard comGuard(m_inExplorerComCall);
+        if (!comGuard.acquired) {
+            if (UsingExplorerCursor()) { outPath.clear(); return true; }
+            return false;
+        }
+        ExplorerFolderView view;
+        if (view.Open(m_watchedDir) && view.itemCount > 0) {
+            SyncExplorerCursorWithView(view, true);
+            if (UsingExplorerCursor()) {
+                outPath = ExplorerStepWithView(view, dir);
+                if (UsingExplorerCursor()) return true;
+                needMaterializeFallback = true;
+            }
+        } else if (UsingExplorerCursor()) {
+            ClearExplorerCursor();
+            needMaterializeFallback = true;
+        }
     }
-    if (!m_playlistReady && !UsingExplorerCursor() && !m_watchedDir.empty() && !m_archive && m_files.size() <= 1) {
+    if (needMaterializeFallback) EnsureMaterialized();
+    return false;
+}
+
+std::wstring FileNavigator::Next() {
+    if (m_bootDeferredHydration) HydrateBootNavigator();
+    if (!m_playlistReady && !UsingExplorerCursor() && !m_watchedDir.empty() && m_files.size() <= 1) {
         // User navigated before background Explorer bind / initial directory scan landed
         EnsureMaterialized();
     }
-    if (UsingExplorerCursor() || (g_runtime.SortOrder == 0 && !m_archive && !m_watchedDir.empty())) {
-        std::wstring stepPath;
-        bool handledByExplorer = false;
-        bool needMaterializeFallback = false;
-        {
-            ScopedExplorerComGuard comGuard(m_inExplorerComCall);
-            if (!comGuard.acquired) {
-                if (UsingExplorerCursor()) return L"";
-            } else {
-                ExplorerFolderView view;
-                if (view.Open(m_watchedDir) && view.itemCount > 0) {
-                    if (g_runtime.SortOrder == 0) {
-                        SyncExplorerCursorWithView(view, true);
-                    }
-                    if (UsingExplorerCursor()) {
-                        handledByExplorer = true;
-                        stepPath = ExplorerStepWithView(view, +1);
-                        if (!UsingExplorerCursor()) {
-                            handledByExplorer = false;
-                            needMaterializeFallback = true;
-                        }
-                    }
-                } else if (UsingExplorerCursor()) {
-                    ClearExplorerCursor();
-                    needMaterializeFallback = true;
-                }
-            }
-        }
-        if (handledByExplorer) {
-            if (stepPath.empty() && g_runtime.NavTraverse) {
-                std::wstring nextFolderImg = FindAdjacentFolderImage(true);
-                if (!nextFolderImg.empty()) {
-                    m_crossFolderMessage = L">>> Entering [" + std::wstring(QuickView::FileNameView(QuickView::ParentPathView(nextFolderImg))) + L"] >>>";
-                    return nextFolderImg;
-                }
-            }
-            return stepPath;
-        }
-        if (needMaterializeFallback) {
-            EnsureMaterialized();
-        }
-    }
+    std::wstring stepPath;
+    if (TryExplorerStep(+1, stepPath)) return stepPath;
 
     if (m_files.empty()) return L"";
-
-    if (g_runtime.NavTraverse) {
-        bool shouldTraverse = false;
-        
-        // Case 1: We are at the end of the current playlist
-        if (m_currentIndex >= (int)m_files.size() - 1) {
-            shouldTraverse = true;
-        } else {
-            // Case 2: The next sibling in the parent directory is a container (folder/archive)
-            std::wstring currentFile = m_files[m_currentIndex];
-            std::wstring physicalCurrent = std::wstring(GetPhysicalHostPath(currentFile));
-            
-            const std::wstring_view parentDir = QuickView::ParentPathView(physicalCurrent);
-            std::vector<std::wstring> siblings = GetSortedSiblings(parentDir);
-            
-            auto it = std::find(siblings.begin(), siblings.end(), physicalCurrent);
-            int idx = (it == siblings.end()) ? -1 : (int)std::distance(siblings.begin(), it);
-            
-            if (idx != -1 && idx < (int)siblings.size() - 1) {
-                const std::wstring& nextSibling = siblings[idx + 1];
-                if (QuickView::IsExistingDirectory(nextSibling.c_str()) || QuickView::IsArchivePath(nextSibling)) {
-                    shouldTraverse = true;
-                }
-            }
-        }
-        
-        if (shouldTraverse) {
-            std::wstring nextFolderImg = FindAdjacentFolderImage(true);
-            if (!nextFolderImg.empty()) {
-                m_crossFolderMessage = L">>> Entering [" + std::wstring(QuickView::FileNameView(QuickView::ParentPathView(nextFolderImg))) + L"] >>>";
-                return nextFolderImg;
-            }
-        }
-    }
-
-    // Wrap around or stop at end
-    if (m_currentIndex + 1 >= (int)m_files.size()) {
-        if (g_runtime.NavLoop) {
-            m_hitEnd = true;
-            m_currentIndex = 0;
-            return m_files[0];
-        }
-        m_hitEnd = true;
-        return L"";
-    }
-
-    m_hitEnd = false;
-    m_currentIndex++;
+    m_hitEnd = (m_currentIndex + 1 >= (int)m_files.size());
+    m_currentIndex = m_hitEnd ? 0 : m_currentIndex + 1;
     return m_files[m_currentIndex];
 }
 
-std::wstring FileNavigator::Previous(bool /*unused*/) {
-    if (m_bootDeferredHydration) {
-        HydrateBootNavigator();
-    }
-    if (!m_playlistReady && !UsingExplorerCursor() && !m_watchedDir.empty() && !m_archive && m_files.size() <= 1) {
+std::wstring FileNavigator::Previous() {
+    if (m_bootDeferredHydration) HydrateBootNavigator();
+    if (!m_playlistReady && !UsingExplorerCursor() && !m_watchedDir.empty() && m_files.size() <= 1) {
         EnsureMaterialized();
     }
-    if (UsingExplorerCursor() || (g_runtime.SortOrder == 0 && !m_archive && !m_watchedDir.empty())) {
-        std::wstring stepPath;
-        bool handledByExplorer = false;
-        bool needMaterializeFallback = false;
-        {
-            ScopedExplorerComGuard comGuard(m_inExplorerComCall);
-            if (!comGuard.acquired) {
-                if (UsingExplorerCursor()) return L"";
-            } else {
-                ExplorerFolderView view;
-                if (view.Open(m_watchedDir) && view.itemCount > 0) {
-                    if (g_runtime.SortOrder == 0) {
-                        SyncExplorerCursorWithView(view, true);
-                    }
-                    if (UsingExplorerCursor()) {
-                        handledByExplorer = true;
-                        stepPath = ExplorerStepWithView(view, -1);
-                        if (!UsingExplorerCursor()) {
-                            handledByExplorer = false;
-                            needMaterializeFallback = true;
-                        }
-                    }
-                } else if (UsingExplorerCursor()) {
-                    ClearExplorerCursor();
-                    needMaterializeFallback = true;
-                }
-            }
-        }
-        if (handledByExplorer) {
-            if (stepPath.empty() && g_runtime.NavTraverse) {
-                std::wstring prevFolderImg = FindAdjacentFolderImage(false);
-                if (!prevFolderImg.empty()) {
-                    m_crossFolderMessage = L"<<< Entering [" + std::wstring(QuickView::FileNameView(QuickView::ParentPathView(prevFolderImg))) + L"] <<<";
-                    return prevFolderImg;
-                }
-            }
-            return stepPath;
-        }
-        if (needMaterializeFallback) {
-            EnsureMaterialized();
-        }
-    }
+    std::wstring stepPath;
+    if (TryExplorerStep(-1, stepPath)) return stepPath;
 
     if (m_files.empty()) return L"";
-
-    if (g_runtime.NavTraverse) {
-        bool shouldTraverse = false;
-        
-        // Case 1: We are at the beginning of the current playlist
-        if (m_currentIndex <= 0) {
-            shouldTraverse = true;
-        } else {
-            // Case 2: The previous sibling in the parent directory is a container (folder/archive)
-            std::wstring currentFile = m_files[m_currentIndex];
-            std::wstring physicalCurrent = std::wstring(GetPhysicalHostPath(currentFile));
-            
-            const std::wstring_view parentDir = QuickView::ParentPathView(physicalCurrent);
-            std::vector<std::wstring> siblings = GetSortedSiblings(parentDir);
-            
-            auto it = std::find(siblings.begin(), siblings.end(), physicalCurrent);
-            int idx = (it == siblings.end()) ? -1 : (int)std::distance(siblings.begin(), it);
-            
-            if (idx > 0) {
-                const std::wstring& prevSibling = siblings[idx - 1];
-                if (QuickView::IsExistingDirectory(prevSibling.c_str()) || QuickView::IsArchivePath(prevSibling)) {
-                    shouldTraverse = true;
-                }
-            }
-        }
-        
-        if (shouldTraverse) {
-            std::wstring prevFolderImg = FindAdjacentFolderImage(false);
-            if (!prevFolderImg.empty()) {
-                m_crossFolderMessage = L"<<< Entering [" + std::wstring(QuickView::FileNameView(QuickView::ParentPathView(prevFolderImg))) + L"] <<<";
-                return prevFolderImg;
-            }
-        }
-    }
-
-    if (m_currentIndex <= 0) {
-        if (g_runtime.NavLoop) {
-            m_hitEnd = true; // Signal OSD
-            m_currentIndex = (int)m_files.size() - 1;
-            return m_files[m_currentIndex];
-        } else {
-            m_hitEnd = true;
-            return L"";
-        }
-    }
-
-    m_hitEnd = false;
-    m_currentIndex--;
+    m_hitEnd = (m_currentIndex <= 0);
+    m_currentIndex = m_hitEnd ? (int)m_files.size() - 1 : m_currentIndex - 1;
     return m_files[m_currentIndex];
 }
 
 std::wstring FileNavigator::First() {
-    if (UsingExplorerCursor() || (g_runtime.SortOrder == 0 && !m_archive && !m_watchedDir.empty())) {
+    if (UsingExplorerCursor() || !m_watchedDir.empty()) {
         std::wstring path;
         bool handledByExplorer = false;
         bool needMaterializeFallback = false;
@@ -875,9 +448,7 @@ std::wstring FileNavigator::First() {
             } else {
                 ExplorerFolderView view;
                 if (view.Open(m_watchedDir) && view.itemCount > 0) {
-                    if (g_runtime.SortOrder == 0) {
-                        SyncExplorerCursorWithView(view, true);
-                    }
+                    SyncExplorerCursorWithView(view, true);
                     if (UsingExplorerCursor()) {
                         handledByExplorer = true;
                         const int saved = m_explorerIndex;
@@ -907,7 +478,7 @@ std::wstring FileNavigator::First() {
 }
 
 std::wstring FileNavigator::Last() {
-    if (UsingExplorerCursor() || (g_runtime.SortOrder == 0 && !m_archive && !m_watchedDir.empty())) {
+    if (UsingExplorerCursor() || !m_watchedDir.empty()) {
         std::wstring path;
         bool handledByExplorer = false;
         bool needMaterializeFallback = false;
@@ -918,9 +489,7 @@ std::wstring FileNavigator::Last() {
             } else {
                 ExplorerFolderView view;
                 if (view.Open(m_watchedDir) && view.itemCount > 0) {
-                    if (g_runtime.SortOrder == 0) {
-                        SyncExplorerCursorWithView(view, true);
-                    }
+                    SyncExplorerCursorWithView(view, true);
                     if (UsingExplorerCursor()) {
                         handledByExplorer = true;
                         const int saved = m_explorerIndex;
@@ -949,28 +518,19 @@ std::wstring FileNavigator::Last() {
     return m_files[m_currentIndex];
 }
 
-std::wstring FileNavigator::GetCrossFolderMessage() {
-    std::wstring msg = m_crossFolderMessage;
-    m_crossFolderMessage.clear(); // Consume
-    return msg;
-}
-
 std::wstring FileNavigator::PeekNext() const {
-    if (UsingExplorerCursor() || (g_runtime.SortOrder == 0 && !m_archive && !m_watchedDir.empty())) {
+    if (UsingExplorerCursor() || !m_watchedDir.empty()) {
         ScopedExplorerComGuard comGuard(m_inExplorerComCall);
         if (comGuard.acquired) {
             ExplorerFolderView view;
             if (view.Open(m_watchedDir) && view.itemCount > 0) {
-                if (g_runtime.SortOrder == 0) {
-                    const_cast<FileNavigator*>(this)->SyncExplorerCursorWithView(view, false);
-                }
+                const_cast<FileNavigator*>(this)->SyncExplorerCursorWithView(view, false);
                 if (UsingExplorerCursor()) {
                     const int next = FindExplorerNeighborWithView(view, +1);
                     if (next < 0) return L"";
                     auto it = m_explorerPathCache.find(next);
                     if (it == m_explorerPathCache.end()) return L"";
-                    const std::wstring rendered = UniqueRenderedSibling(it->second);
-                    return rendered.empty() ? it->second : rendered;
+                    return it->second;
                 }
             }
         }
@@ -982,21 +542,18 @@ std::wstring FileNavigator::PeekNext() const {
 }
 
 std::wstring FileNavigator::PeekPrevious() const {
-    if (UsingExplorerCursor() || (g_runtime.SortOrder == 0 && !m_archive && !m_watchedDir.empty())) {
+    if (UsingExplorerCursor() || !m_watchedDir.empty()) {
         ScopedExplorerComGuard comGuard(m_inExplorerComCall);
         if (comGuard.acquired) {
             ExplorerFolderView view;
             if (view.Open(m_watchedDir) && view.itemCount > 0) {
-                if (g_runtime.SortOrder == 0) {
-                    const_cast<FileNavigator*>(this)->SyncExplorerCursorWithView(view, false);
-                }
+                const_cast<FileNavigator*>(this)->SyncExplorerCursorWithView(view, false);
                 if (UsingExplorerCursor()) {
                     const int prev = FindExplorerNeighborWithView(view, -1);
                     if (prev < 0) return L"";
                     auto it = m_explorerPathCache.find(prev);
                     if (it == m_explorerPathCache.end()) return L"";
-                    const std::wstring rendered = UniqueRenderedSibling(it->second);
-                    return rendered.empty() ? it->second : rendered;
+                    return it->second;
                 }
             }
         }
@@ -1043,10 +600,6 @@ bool FileNavigator::RemoveAt(int index) {
     }
     if (index < 0 || index >= (int)m_files.size()) return false;
     
-    ImageID id = (index < (int)m_ids.size()) ? m_ids[index] : 0;
-    if (id != 0) {
-        m_pairedRaws.erase(id);
-    }
     
     m_files.erase(m_files.begin() + index);
     if (index < (int)m_sizes.size()) m_sizes.erase(m_sizes.begin() + index);
@@ -1101,36 +654,10 @@ const std::wstring& FileNavigator::TryGetCachedFile(int index) const {
 }
 
 std::wstring FileNavigator::GetResolvedPath(const std::wstring& requestedPath) const {
-    if (m_archive && m_archive->IsValid() && requestedPath == m_archivePath) {
-        if (!m_files.empty() && m_currentIndex >= 0 && m_currentIndex < (int)m_files.size()) {
-            return m_files[m_currentIndex];
-        }
-    }
-
-    // [RAW+JPEG Pairing] A RAW folded behind its rendered sibling resolves to
-    // that sibling: with pairing enabled the pair is one logical photo and the
-    // rendered file is its visible face, regardless of which file was opened.
-    if (!m_pairedRaws.empty()) {
-        for (const auto& [renderedId, raw] : m_pairedRaws) {
-            if (_wcsicmp(raw.path.c_str(), requestedPath.c_str()) == 0) {
-                for (size_t i = 0; i < m_ids.size(); ++i) {
-                    if (m_ids[i] == renderedId) return m_files[i];
-                }
-                break;
-            }
-        }
-    }
-
     return requestedPath;
 }
 
 int FileNavigator::FindIndex(const std::wstring& path) const {
-    // Handle virtual path matching where we might be passed just the archive path from OS
-    if (m_archive && m_archive->IsValid()) {
-        if (path == m_archivePath) {
-            return 0; // Return first entry if they try to open the archive itself
-        }
-    }
 
     if (UsingExplorerCursor()) {
         if (PathsEqualCi(CurrentVisiblePath(), path)) return m_explorerIndex;
@@ -1151,9 +678,6 @@ bool FileNavigator::TrySelectExisting(const std::wstring& path) {
 
     if (UsingExplorerCursor()) {
         if (PathsEqualCi(CurrentVisiblePath(), path)) return true;
-        for (const auto& [id, raw] : m_pairedRaws) {
-            if (PathsEqualCi(raw.path, path)) return true;
-        }
         SeedOpenedFile(path);
         if (TryBindExplorer(m_watchedDir, CurrentVisiblePath())) return true;
         ClearExplorerCursor();
@@ -1161,39 +685,16 @@ bool FileNavigator::TrySelectExisting(const std::wstring& path) {
         return false;
     }
 
-    if (m_files.empty()) return false;
-
     for (size_t i = 0; i < m_files.size(); ++i) {
         if (_wcsicmp(m_files[i].c_str(), path.c_str()) == 0) {
             SetIndex((int)i);
             return true;
         }
     }
-
-    if (!m_pairedRaws.empty()) {
-        for (const auto& [renderedId, raw] : m_pairedRaws) {
-            if (_wcsicmp(raw.path.c_str(), path.c_str()) == 0) {
-                for (size_t i = 0; i < m_ids.size(); ++i) {
-                    if (m_ids[i] == renderedId) {
-                        SetIndex((int)i);
-                        return true;
-                    }
-                }
-                break;
-            }
-        }
-    }
-
-    if (m_archive && m_archive->IsValid() && _wcsicmp(path.c_str(), m_archivePath.c_str()) == 0) {
-        SetIndex(0);
-        return true;
-    }
     return false;
 }
 
 void FileNavigator::SeedOpenedFile(const std::wstring& path) {
-    m_archive.reset();
-    m_archivePath.clear();
     m_hitEnd = false;
     m_playlistReady = false;
     AdoptCurrentFile(path);
@@ -1220,10 +721,11 @@ bool FileNavigator::CollectFolderEntries(const std::wstring& dir, std::vector<So
 
         const std::wstring_view name(ffd.cFileName);
         const std::wstring_view ext = QuickView::ExtensionOf(name);
-        if (m_documentOnlyScan) {
-            if (!QuickView::IsNonImageDocumentExtension(ext)) continue;
-        } else {
+        if (!QuickView::IsBrowsableExtension(ext)) {
+            // A turned-off video type: only the file that was opened stays.
             if (!QuickView::IsPlaylistImageExtension(ext)) continue;
+            std::lock_guard<std::mutex> lock(m_keepPathMutex);
+            if (_wcsicmp(QuickView::JoinPath(dir, name).c_str(), m_keepPath.c_str()) != 0) continue;
         }
 
         SortEntry e;
@@ -1267,46 +769,9 @@ std::wstring FileNavigator::CurrentVisiblePath() const {
 }
 
 void FileNavigator::AdoptCurrentFile(const std::wstring& path) {
-    uintmax_t sz = QuickView::QueryFileSize(path.c_str());
-    std::wstring visible = path;
-    m_pairedRaws.clear();
-    if (g_config.PairRawJpeg && QuickView::IsRawPath(path)) {
-        std::wstring rendered = UniqueRenderedSibling(path);
-        if (!rendered.empty()) {
-            const ImageID rid = ComputePathHash(rendered);
-            bool skip = false;
-            {
-                std::lock_guard<std::mutex> lock(m_verifyMutex);
-                skip = m_verifyUnpaired.find(rid) != m_verifyUnpaired.end();
-            }
-            if (!skip) {
-                m_pairedRaws.emplace(rid, PairedRaw{ path, sz, ComputePathHash(path) });
-                visible = std::move(rendered);
-                sz = QuickView::QueryFileSize(visible.c_str());
-            }
-        }
-    } else if (g_config.PairRawJpeg && QuickView::IsRenderedPairExtension(QuickView::ExtensionOf(path))) {
-        uintmax_t rawSz = 0;
-        std::wstring rawSibling = UniqueRawSibling(path, &rawSz);
-        if (!rawSibling.empty()) {
-            const ImageID rid = ComputePathHash(visible);
-            bool skip = false;
-            {
-                std::lock_guard<std::mutex> lock(m_verifyMutex);
-                skip = m_verifyUnpaired.find(rid) != m_verifyUnpaired.end();
-            }
-            if (!skip) {
-                const ImageID rawId = ComputePathHash(rawSibling);
-                m_pairedRaws.emplace(rid, PairedRaw{ std::move(rawSibling), rawSz, rawId });
-            }
-        }
-    }
-    m_files.clear();
-    m_sizes.clear();
-    m_ids.clear();
-    m_files.push_back(visible);
-    m_sizes.push_back(sz);
-    m_ids.push_back(ComputePathHash(visible));
+    m_files.assign(1, path);
+    m_sizes.assign(1, QuickView::QueryFileSize(path.c_str()));
+    m_ids.assign(1, ComputePathHash(path));
 }
 
 const std::wstring& FileNavigator::CacheExplorerPath(int index, std::wstring path) const {
@@ -1321,17 +786,9 @@ bool FileNavigator::IsExplorerVisibleImage(const std::wstring& path) const {
     if (path.empty()) return false;
     const DWORD attr = GetFileAttributesW(path.c_str());
     if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return false;
-    if (!QuickView::IsPlaylistImageExtension(QuickView::ExtensionOf(path))) return false;
-    if (g_config.PairRawJpeg && QuickView::IsRawPath(path)) {
-        const std::wstring rendered = UniqueRenderedSibling(path);
-        if (!rendered.empty()) {
-            const ImageID rid = ComputePathHash(rendered);
-            std::lock_guard<std::mutex> lock(m_verifyMutex);
-            if (m_verifyUnpaired.find(rid) == m_verifyUnpaired.end()) return false;
-        }
-    }
-    return true;
+    return QuickView::IsBrowsableExtension(QuickView::ExtensionOf(path));
 }
+
 
 void FileNavigator::ApplyExplorerBindResult(ExplorerBindResult&& res) {
     m_explorerBound = true;
@@ -1352,7 +809,7 @@ void FileNavigator::ApplyExplorerBindResult(ExplorerBindResult&& res) {
 }
 
 bool FileNavigator::TryBindExplorer(const std::wstring& dir, const std::wstring& openedPath) {
-    if (dir.empty() || openedPath.empty() || g_runtime.SortOrder != 0) {
+    if (dir.empty() || openedPath.empty()) {
         ClearExplorerCursor();
         return false;
     }
@@ -1382,7 +839,7 @@ void FileNavigator::PrefetchExplorerWindowAround(const ExplorerFolderView& view,
 }
 
 bool FileNavigator::SyncExplorerCursorWithView(const ExplorerFolderView& view, bool allowDematerialize) {
-    if (g_runtime.SortOrder != 0 || m_archive || m_watchedDir.empty()) return UsingExplorerCursor();
+    if (m_watchedDir.empty()) return UsingExplorerCursor();
     if (!view.view || view.itemCount <= 0) return UsingExplorerCursor();
 
     SORTCOLUMN sc{};
@@ -1435,7 +892,7 @@ bool FileNavigator::SyncExplorerCursorWithView(const ExplorerFolderView& view, b
 }
 
 bool FileNavigator::SyncExplorerCursor(bool allowDematerialize) {
-    if (g_runtime.SortOrder != 0 || m_archive || m_watchedDir.empty()) return UsingExplorerCursor();
+    if (m_watchedDir.empty()) return UsingExplorerCursor();
 
     ScopedExplorerComGuard comGuard(m_inExplorerComCall);
     if (!comGuard.acquired) return UsingExplorerCursor();
@@ -1457,8 +914,7 @@ int FileNavigator::FindExplorerNeighborWithView(const ExplorerFolderView& view, 
     for (int n = 0; n < view.itemCount; ++n) {
         i += dir;
         if (i < 0 || i >= view.itemCount) {
-            if (!g_runtime.NavLoop) return -2;
-            i = (dir > 0) ? 0 : view.itemCount - 1;
+                        i = (dir > 0) ? 0 : view.itemCount - 1;
         }
         if (i == m_explorerIndex) return -2;
         std::wstring path = view.PathAt(i);
@@ -1489,7 +945,7 @@ std::wstring FileNavigator::ExplorerStepWithView(const ExplorerFolderView& view,
         m_hitEnd = true;
         return L"";
     }
-    m_hitEnd = (g_runtime.NavLoop && ((dir > 0 && next < m_explorerIndex) || (dir < 0 && next > m_explorerIndex)));
+    m_hitEnd = (((dir > 0 && next < m_explorerIndex) || (dir < 0 && next > m_explorerIndex)));
     m_explorerIndex = next;
     m_currentIndex = next;
     auto it = m_explorerPathCache.find(next);
@@ -1543,10 +999,10 @@ void FileNavigator::EnsureMaterialized(bool forceEvenIfExplorerBound) {
     if (m_bootDeferredHydration) {
         HydrateBootNavigator();
     }
-    if (m_playlistReady || m_archive) return;
+    if (m_playlistReady) return;
     // Auto + live Explorer view: keep the cursor unless caller explicitly demands
     // a materialized playlist (e.g. GalleryOverlay).
-    if (!forceEvenIfExplorerBound && g_runtime.SortOrder == 0 && !m_watchedDir.empty()) {
+    if (!forceEvenIfExplorerBound && !m_watchedDir.empty()) {
         if (UsingExplorerCursor() || TryBindExplorer(m_watchedDir, CurrentVisiblePath())) {
             return;
         }
@@ -1611,214 +1067,6 @@ ImageID FileNavigator::GetImageID(int index) const {
     return m_ids[index];
 }
 
-bool FileNavigator::ParseVirtualPath(const std::wstring& path, std::wstring& outArchivePath, size_t& outIndex) {
-    size_t firstPipe = path.find(L"|");
-    if (firstPipe == std::wstring::npos) return false;
-
-    size_t secondPipe = path.find(L"|", firstPipe + 1);
-    if (secondPipe == std::wstring::npos) return false;
-
-    outArchivePath = path.substr(0, firstPipe);
-    size_t index = 0;
-    size_t len = secondPipe - firstPipe - 1;
-    if (len == 0) return false;
-    
-    for (size_t i = firstPipe + 1; i < secondPipe; ++i) {
-        wchar_t c = path[i];
-        if (c >= L'0' && c <= L'9') {
-            index = index * 10 + (c - L'0');
-        } else {
-            return false; // Invalid character
-        }
-    }
-    outIndex = index;
-    return true;
-}
-
-std::wstring FileNavigator::MakeMultiPagePath(const std::wstring& hostPath, uint32_t pageIndex, uint32_t /*totalPages*/) {
-    return hostPath + L"|" + std::to_wstring(pageIndex) + L"|Page " + std::to_wstring(pageIndex + 1);
-}
-
-std::wstring FileNavigator::MakeIcoFramePath(const std::wstring& hostPath, uint32_t frameIndex, uint16_t w, uint16_t h, uint16_t /*bpp*/) {
-    return hostPath + L"|" + std::to_wstring(frameIndex) + L"|" + std::to_wstring(w) + L"x" + std::to_wstring(h);
-}
-
-bool FileNavigator::IsMultiPageVirtualPath(const std::wstring& path) {
-    std::wstring host;
-    size_t idx = 0;
-    if (!ParseVirtualPath(path, host, idx)) return false;
-    return !QuickView::IsArchiveExtension(QuickView::ExtensionOf(host));
-}
-
-std::wstring FileNavigator::GetPhysicalPath(const std::wstring& path) {
-    const size_t pipe = path.find(L'|');
-    if (pipe == std::wstring::npos) return path;
-    return path.substr(0, pipe);
-}
-
-bool FileNavigator::EnterBookModeWithPages(const std::wstring& hostPath, std::vector<std::wstring> pagePaths, uint32_t startPage, bool allowSinglePage) {
-    if (hostPath.empty() || pagePaths.empty() || (!allowSinglePage && pagePaths.size() <= 1) || m_archive) return false;
-    if (m_bookModeActive && _wcsicmp(m_bookHostPath.c_str(), hostPath.c_str()) == 0) {
-        if (m_files.size() == pagePaths.size()) {
-            m_currentIndex = static_cast<int>((std::min<size_t>)(startPage, m_files.size() - 1));
-        }
-        return true;
-    }
-
-    EnsureMaterialized();
-    StopDirectoryWatcher();
-
-    m_savedFolderFiles = m_files;
-    m_savedFolderSizes = m_sizes;
-    m_savedFolderIds = m_ids;
-    m_savedFolderPairedRaws = m_pairedRaws;
-    m_savedFolderIndex = m_currentIndex;
-    m_savedWatchedDir = m_watchedDir;
-
-    m_bookHostPath = hostPath;
-    m_savedFromArchive = false;
-    m_documentOnlyScan = false;
-    m_bookModeActive = true;
-
-    const uintmax_t hostSize = QuickView::QueryFileSize(hostPath.c_str());
-    m_files = std::move(pagePaths);
-    m_sizes.assign(m_files.size(), hostSize);
-    m_ids.clear();
-    m_ids.reserve(m_files.size());
-    for (const auto& vp : m_files) {
-        m_ids.push_back(ComputePathHash(vp));
-    }
-    m_pairedRaws.clear();
-    m_currentIndex = static_cast<int>((std::min<size_t>)(startPage, m_files.size() - 1));
-    m_playlistReady = true;
-    m_hitEnd = false;
-    return true;
-}
-
-bool FileNavigator::EnterMultiPageBookMode(const std::wstring& hostPath, uint32_t pageCount, uint32_t startPage, bool allowSinglePage) {
-    if (hostPath.empty() || pageCount == 0 || (!allowSinglePage && pageCount <= 1) || m_archive) return false;
-    std::vector<std::wstring> pages;
-    pages.reserve(pageCount);
-    for (uint32_t i = 0; i < pageCount; ++i) {
-        pages.push_back(MakeMultiPagePath(hostPath, i, pageCount));
-    }
-    return EnterBookModeWithPages(hostPath, std::move(pages), startPage, allowSinglePage);
-}
-
-bool FileNavigator::ExitBookMode(std::wstring& outTargetPath) {
-    outTargetPath.clear();
-    const bool isDocumentBook = (m_bookModeActive && QuickView::IsDocumentPath(m_bookHostPath));
-    if (m_archive || isDocumentBook) {
-        const std::wstring hostDoc = m_archive ? m_archivePath : m_bookHostPath;
-        const std::wstring parentDir(QuickView::ParentPathView(hostDoc));
-        if (parentDir.empty()) return false;
-
-        StopPairVerification();
-        StopDirectoryWatcher();
-        m_archive.reset();
-        m_archivePath.clear();
-        m_savedFolderFiles.clear();
-        m_savedFolderSizes.clear();
-        m_savedFolderIds.clear();
-        m_savedFolderPairedRaws.clear();
-        m_savedFolderIndex = -1;
-        m_savedWatchedDir.clear();
-
-        m_bookModeActive = false;
-        m_savedFromArchive = true;
-        m_bookHostPath = hostDoc;
-        m_documentOnlyScan = true;
-
-        std::vector<SortEntry> entries;
-        CollectFolderEntries(parentDir, entries);
-        bool hasHost = false;
-        for (const auto& e : entries) {
-            if (_wcsicmp(e.p.c_str(), hostDoc.c_str()) == 0) {
-                hasHost = true;
-                break;
-            }
-        }
-        if (!hasHost) {
-            SortEntry e;
-            e.p = hostDoc;
-            e.s = QuickView::QueryFileSize(hostDoc.c_str());
-            e.m = QuickView::QueryFileLastWriteTicks(hostDoc.c_str());
-            const auto ext = QuickView::ExtensionOf(hostDoc);
-            for (wchar_t c : ext) e.t.push_back(QuickView::ToLowerAscii(c));
-            entries.push_back(std::move(e));
-        }
-
-        int sortOrder = g_runtime.SortOrder;
-        bool sortDesc = g_runtime.SortDescending;
-        if (sortOrder == 0) {
-            int mapped = 1;
-            bool mappedDesc = sortDesc;
-            if (ResolveExplorerSortColumn(parentDir, mapped, mappedDesc)) {
-                sortOrder = mapped;
-                sortDesc = mappedDesc;
-            } else {
-                sortOrder = 1;
-            }
-        }
-        SortEntries(entries, sortOrder, sortDesc);
-
-        m_pairedRaws.clear();
-        m_files.clear();
-        m_sizes.clear();
-        m_ids.clear();
-        m_currentIndex = 0;
-        for (size_t i = 0; i < entries.size(); ++i) {
-            m_files.push_back(entries[i].p);
-            m_sizes.push_back(entries[i].s);
-            m_ids.push_back(ComputePathHash(entries[i].p));
-            if (_wcsicmp(entries[i].p.c_str(), hostDoc.c_str()) == 0) {
-                m_currentIndex = static_cast<int>(i);
-            }
-        }
-        m_watchedDir = parentDir;
-        m_playlistReady = true;
-        m_hitEnd = false;
-        outTargetPath = hostDoc;
-        return true;
-    }
-
-    if (!m_bookModeActive) return false;
-
-    const std::wstring host = m_bookHostPath;
-    m_files = std::move(m_savedFolderFiles);
-    m_sizes = std::move(m_savedFolderSizes);
-    m_ids = std::move(m_savedFolderIds);
-    m_pairedRaws = std::move(m_savedFolderPairedRaws);
-    m_watchedDir = std::move(m_savedWatchedDir);
-    m_savedFolderFiles.clear();
-    m_savedFolderSizes.clear();
-    m_savedFolderIds.clear();
-    m_savedFolderPairedRaws.clear();
-
-    m_currentIndex = m_savedFolderIndex;
-    for (size_t i = 0; i < m_files.size(); ++i) {
-        if (_wcsicmp(m_files[i].c_str(), host.c_str()) == 0) {
-            m_currentIndex = static_cast<int>(i);
-            break;
-        }
-    }
-    if (m_currentIndex < 0 && !m_files.empty()) m_currentIndex = 0;
-    m_bookModeActive = false;
-    m_savedFromArchive = false;
-    m_bookHostPath.clear();
-    m_playlistReady = !m_files.empty();
-    m_hitEnd = false;
-    outTargetPath = host;
-    return true;
-}
-
-bool FileNavigator::ReenterArchiveBookMode() {
-    if (!m_savedFromArchive || m_bookHostPath.empty()) return false;
-    std::wstring archiveToOpen = m_bookHostPath;
-    Initialize(archiveToOpen, m_hwnd, false);
-    return (m_archive != nullptr && m_archive->IsValid());
-}
-
 void FileNavigator::ApplyPendingScanResult() {
     std::optional<ExplorerBindResult> bindResult;
     DirectoryScanResult result;
@@ -1836,23 +1084,20 @@ void FileNavigator::ApplyPendingScanResult() {
         }
     }
 
-    if (bindResult && bindResult->bound && !m_playlistReady.load() && g_runtime.SortOrder == 0 &&
-        !m_explorerBound && PathIsSameShot(CurrentVisiblePath(), bindResult->openedPath)) {
+    if (bindResult && bindResult->bound && !m_playlistReady.load() &&
+        !m_explorerBound && PathsEqualCi(CurrentVisiblePath(), bindResult->openedPath)) {
         ApplyExplorerBindResult(std::move(*bindResult));
     }
 
     if (!hasScanResult) return;
 
     // Cache current path BEFORE swap for index reconciliation
-    std::wstring currentPath = CurrentVisiblePath();
+    const std::wstring currentPath = CurrentVisiblePath();
 
-    // O(1) swap
     m_files = std::move(result.files);
     m_sizes = std::move(result.sizes);
     m_ids = std::move(result.ids);
-    m_pairedRaws = std::move(result.pairedRaws);
 
-    // Relocate current index in new list
     if (!currentPath.empty()) {
         auto it = std::find_if(m_files.begin(), m_files.end(), [&](const std::wstring& f) {
             return _wcsicmp(f.c_str(), currentPath.c_str()) == 0;
@@ -1860,233 +1105,14 @@ void FileNavigator::ApplyPendingScanResult() {
         if (it != m_files.end()) {
             m_currentIndex = (int)std::distance(m_files.begin(), it);
         } else {
-            // [RAW+JPEG Pairing] The viewed RAW may have just been folded
-            // behind its rendered sibling (e.g. its JPG appeared on disk) --
-            // relocate to the pair instead of clamping.
-            bool redirected = false;
-            for (const auto& [renderedId, raw] : m_pairedRaws) {
-                if (_wcsicmp(raw.path.c_str(), currentPath.c_str()) == 0) {
-                    for (size_t i = 0; i < m_ids.size(); ++i) {
-                        if (m_ids[i] == renderedId) {
-                            m_currentIndex = (int)i;
-                            redirected = true;
-                            break;
-                        }
-                    }
-                    break;
-                }
-            }
-
-            // Fallback: file was deleted externally — clamp to nearest valid index
-            if (!redirected) {
-                if (m_currentIndex >= (int)m_files.size()) {
-                    m_currentIndex = (int)m_files.size() - 1;
-                }
-                if (m_files.empty()) m_currentIndex = -1;
-            }
+            // File was deleted externally — clamp to nearest valid index
+            if (m_currentIndex >= (int)m_files.size()) m_currentIndex = (int)m_files.size() - 1;
+            if (m_files.empty()) m_currentIndex = -1;
         }
     }
 
     m_playlistReady = true;
     ClearExplorerCursor();
-
-    // [RAW+JPEG Pairing] A rescan may have folded new pairs -- verify them.
-    // Already-verified pairs are skipped, so this cannot loop.
-    StartPairVerification();
-}
-
-void FileNavigator::RescanDirectory() {
-    if (m_watchedDir.empty()) return; // archive or no folder open
-    // Join any in-flight verification pass first: it could otherwise post a
-    // result computed before this one right after it.
-    StopPairVerification();
-    DirectoryScanResult result = PerformDirectoryScan();
-    {
-        std::lock_guard<std::mutex> lock(m_scanResultMutex);
-        m_pendingScanResult = std::move(result);
-    }
-    ApplyPendingScanResult();
-}
-
-int64_t FileNavigator::ParseExifDateTime(const std::string& exifDateTime) {
-    int y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;
-    if (sscanf_s(exifDateTime.c_str(), "%d:%d:%d %d:%d:%d", &y, &mo, &d, &h, &mi, &se) != 6) return 0;
-    if (y < 1970 || y > 3000 || mo < 1 || mo > 12 || d < 1 || d > 31) return 0;
-    std::tm t{};
-    t.tm_year = y - 1900;
-    t.tm_mon = mo - 1;
-    t.tm_mday = d;
-    t.tm_hour = h;
-    t.tm_min = mi;
-    t.tm_sec = se;
-    t.tm_isdst = -1;
-    const time_t tt = std::mktime(&t); // local time, matching LibRaw's own conversion
-    return tt <= 0 ? 0 : (int64_t)tt;
-}
-
-// [RAW+JPEG Pairing] Capture time (DateTimeOriginal) of a JPEG file via
-// easyexif (a JPEG-only parser: exif.cpp rejects anything not starting with
-// FFD8); 0 when unreadable.
-static int64_t ReadJpegCaptureTime(const std::wstring& path) {
-    FILE* fp = nullptr;
-    _wfopen_s(&fp, path.c_str(), L"rb");
-    if (!fp) return 0;
-    unsigned char buf[65536];
-    size_t bytes = fread(buf, 1, sizeof(buf), fp);
-    fclose(fp);
-    if (bytes == 0) return 0;
-    easyexif::EXIFInfo info;
-    if (info.parseFrom(buf, (unsigned)bytes) != PARSE_EXIF_SUCCESS) return 0;
-    return FileNavigator::ParseExifDateTime(info.DateTimeOriginal);
-}
-
-void FileNavigator::StartPairVerification() {
-    if (!m_hwnd || m_pairedRaws.empty() || m_watchedDir.empty()) return;
-
-    // Snapshot the pairs that still need a capture-time check
-    struct VerifyItem {
-        std::wstring renderedPath;
-        std::wstring rawPath;
-        ImageID renderedId = 0;
-    };
-    std::vector<VerifyItem> todo;
-    {
-        std::lock_guard<std::mutex> lock(m_verifyMutex);
-        for (const auto& [renderedId, raw] : m_pairedRaws) {
-            if (m_verifyDone.find(renderedId) != m_verifyDone.end()) continue;
-            for (size_t i = 0; i < m_ids.size(); ++i) {
-                if (m_ids[i] == renderedId) {
-                    todo.push_back({ m_files[i], raw.path, renderedId });
-                    break;
-                }
-            }
-        }
-    }
-    if (todo.empty()) return;
-
-    StopPairVerification();
-    const uint32_t gen = ++m_verifyGeneration;
-    m_verifyThread = std::thread([this, gen, todo = std::move(todo)]() {
-        bool anyUnpaired = false;
-        for (const auto& item : todo) {
-            if (m_verifyGeneration.load() != gen) return; // superseded
-
-            // Rendered side: dispatch by extension -- JPEG through easyexif
-            // (fastest), everything else (HEIF) straight to the fallback
-            // reader (WIC). A JPEG whose date lives only in XMP gets one WIC
-            // retry too.
-            const std::wstring_view rext = QuickView::ExtensionOf(item.renderedPath);
-            const bool isJpeg = QuickView::ExtEqualsIgnoreCase(rext, L".jpg")
-                             || QuickView::ExtEqualsIgnoreCase(rext, L".jpeg");
-            const auto fallbackReader = s_captureTimeFallback.load(std::memory_order_acquire);
-            int64_t tRendered = isJpeg ? ReadJpegCaptureTime(item.renderedPath) : 0;
-            if (tRendered == 0 && fallbackReader) {
-                tRendered = fallbackReader(item.renderedPath.c_str());
-            }
-
-            // RAW side: always the fallback reader (LibRaw branch)
-            const int64_t tRaw = fallbackReader ? fallbackReader(item.rawPath.c_str()) : 0;
-
-            std::lock_guard<std::mutex> lock(m_verifyMutex);
-            m_verifyDone.insert(item.renderedId);
-            if (PairVerificationFails(tRendered, tRaw)) {
-                m_verifyUnpaired.insert(item.renderedId);
-                anyUnpaired = true;
-            }
-        }
-        if (!anyUnpaired || m_verifyGeneration.load() != gen) return;
-
-        // Split the mismatched pairs back up: rescan with the blacklist in
-        // effect and hand the result to the main thread through the exact
-        // channel the directory watcher already uses (one atomic list swap).
-        DirectoryScanResult result = PerformDirectoryScan();
-        if (m_verifyGeneration.load() != gen) return;
-        {
-            std::lock_guard<std::mutex> lock(m_scanResultMutex);
-            m_pendingScanResult = std::move(result);
-        }
-        PostMessageW(m_hwnd, WM_NAVIGATOR_DIR_CHANGED, 0, 0);
-    });
-}
-
-void FileNavigator::StopPairVerification(bool forceSync) {
-    ++m_verifyGeneration; // cancel the running pass, if any
-    if (m_verifyThread.joinable()) {
-        if (forceSync) {
-            m_verifyThread.join();
-        } else {
-            m_verifyThread.detach();
-        }
-    }
-}
-
-void FileNavigator::ApplyRawJpegPairing(std::vector<SortEntry>& entries,
-                                        std::unordered_map<ImageID, PairedRaw>& outPairedRaws,
-                                        const std::unordered_set<ImageID>* skipRendered) {
-    outPairedRaws.clear();
-
-    // Early exit: pairing is only possible when the folder mixes camera RAWs
-    // with whitelisted rendered stills. One cheap in-memory pass, no I/O.
-    bool anyRaw = false, anyRendered = false;
-    for (const auto& e : entries) {
-        anyRaw = anyRaw || QuickView::IsRawExtension(e.t);
-        anyRendered = anyRendered || QuickView::IsRenderedPairExtension(e.t);
-        if (anyRaw && anyRendered) break;
-    }
-    if (!anyRaw || !anyRendered) return;
-
-    // Group pairing candidates by lowercase stem (file name minus extension;
-    // the scan covers a single directory, so the stem identifies the shot).
-    // Non-candidates (e.g. a same-name .png screenshot) neither pair nor
-    // block a pair.
-    struct Group {
-        int rawIdx = -1;
-        int renderedIdx = -1;
-        int rawCount = 0;
-        int renderedCount = 0;
-    };
-    std::unordered_map<std::wstring, Group> groups;
-    groups.reserve(entries.size());
-    for (int i = 0; i < (int)entries.size(); ++i) {
-        const auto& e = entries[i];
-        const bool isRaw = QuickView::IsRawExtension(e.t);
-        const bool isRendered = !isRaw && QuickView::IsRenderedPairExtension(e.t);
-        if (!isRaw && !isRendered) continue;
-
-        const size_t sep = e.p.find_last_of(L"\\/");
-        const size_t start = (sep == std::wstring::npos) ? 0 : sep + 1;
-        std::wstring stem = e.p.substr(start, e.p.size() - start - e.t.size());
-        std::transform(stem.begin(), stem.end(), stem.begin(), [](wchar_t c){ return std::towlower(c); });
-
-        Group& g = groups[stem];
-        if (isRaw) { g.rawCount++; g.rawIdx = i; }
-        else       { g.renderedCount++; g.renderedIdx = i; }
-    }
-
-    // Strict 1:1: fold only when a stem has exactly one RAW and exactly one
-    // rendered still. Ambiguous groups (rename collisions, bracketing
-    // leftovers) stay fully visible so the user can see and resolve them.
-    std::vector<char> hide(entries.size(), 0);
-    for (const auto& [stem, g] : groups) {
-        if (g.rawCount != 1 || g.renderedCount != 1) continue;
-        const SortEntry& raw = entries[g.rawIdx];
-        const SortEntry& rendered = entries[g.renderedIdx];
-        const ImageID renderedId = ComputePathHash(rendered.p);
-        // Capture-time verification confirmed these are different shots
-        if (skipRendered && skipRendered->find(renderedId) != skipRendered->end()) continue;
-        outPairedRaws.emplace(renderedId,
-                              PairedRaw{ raw.p, raw.s, ComputePathHash(raw.p) });
-        hide[g.rawIdx] = 1;
-    }
-    if (outPairedRaws.empty()) return;
-
-    // Drop the hidden RAW entries, preserving sort order.
-    std::vector<SortEntry> kept;
-    kept.reserve(entries.size() - outPairedRaws.size());
-    for (size_t i = 0; i < entries.size(); ++i) {
-        if (!hide[i]) kept.push_back(std::move(entries[i]));
-    }
-    entries = std::move(kept);
 }
 
 bool FileNavigator::ResolveExplorerSortColumn(const std::wstring& targetDir, int& sortOrder, bool& sortDesc) {
@@ -2132,17 +1158,11 @@ void FileNavigator::SortEntries(std::vector<SortEntry>& entries, int sortOrder, 
                 cmp = StrCmpLogicalW(nameA, nameB);
                 break;
             case 2: // Modified
+            case 3: // Date taken: the live Explorer cursor follows it exactly;
+                    // this fallback (no Explorer window) approximates it with the modified date.
                 if (a.m < b.m) cmp = -1;
                 else if (a.m > b.m) cmp = 1;
-                else cmp = StrCmpLogicalW(nameA, nameB); // Fallback
-                break;
-            case 3: // Date Taken
-                if (a.exifDate.empty() && !b.exifDate.empty()) cmp = 1; // Empty goes last
-                else if (!a.exifDate.empty() && b.exifDate.empty()) cmp = -1;
-                else {
-                    cmp = a.exifDate.compare(b.exifDate);
-                    if (cmp == 0) cmp = StrCmpLogicalW(nameA, nameB);
-                }
+                else cmp = StrCmpLogicalW(nameA, nameB);
                 break;
             case 4: // Size
                 if (a.s < b.s) cmp = -1;
@@ -2160,160 +1180,23 @@ void FileNavigator::SortEntries(std::vector<SortEntry>& entries, int sortOrder, 
     });
 }
 
-std::wstring_view FileNavigator::GetPhysicalHostPath(std::wstring_view vfsPath) {
-    auto pos = vfsPath.find(L'|');
-    if (pos != std::wstring_view::npos) {
-        return vfsPath.substr(0, pos);
-    }
-    return vfsPath;
-}
-
-std::vector<std::wstring> FileNavigator::GetSortedSiblings(std::wstring_view parentDir) {
-    std::vector<std::wstring> siblings;
-    if (parentDir.empty()) return siblings;
-    const std::wstring pattern = QuickView::JoinPath(parentDir, L"*");
-    WIN32_FIND_DATAW ffd{};
-    HANDLE hFind = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &ffd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-    if (hFind == INVALID_HANDLE_VALUE) return siblings;
-
-    do {
-        if (ffd.cFileName[0] == L'.' &&
-            (ffd.cFileName[1] == L'\0' || (ffd.cFileName[1] == L'.' && ffd.cFileName[2] == L'\0'))) {
-            continue;
-        }
-        const std::wstring_view name(ffd.cFileName);
-        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            siblings.push_back(QuickView::JoinPath(parentDir, name));
-        } else if (QuickView::IsSupportedExtension(QuickView::ExtensionOf(name))) {
-            siblings.push_back(QuickView::JoinPath(parentDir, name));
-        }
-    } while (FindNextFileW(hFind, &ffd));
-    FindClose(hFind);
-
-    std::sort(siblings.begin(), siblings.end(), [](const std::wstring& a, const std::wstring& b) {
-        return StrCmpLogicalW(a.c_str(), b.c_str()) < 0;
-    });
-    return siblings;
-}
-
-std::wstring FileNavigator::FindAdjacentFolderImage(bool next) {
-    std::wstring currentFile = CurrentVisiblePath();
-    if (currentFile.empty()) return L"";
-
-    const std::wstring currentPhysical(GetPhysicalHostPath(currentFile));
-    const std::wstring_view parentDir = QuickView::ParentPathView(currentPhysical);
-    if (parentDir.empty() || parentDir == currentPhysical) return L"";
-
-    std::vector<std::wstring> siblings = GetSortedSiblings(parentDir);
-    if (siblings.empty()) return L"";
-
-    auto it = std::find(siblings.begin(), siblings.end(), currentPhysical);
-    int idx = (it == siblings.end()) ? -1 : (int)std::distance(siblings.begin(), it);
-
-    if (idx == -1) return L"";
-
-    int nextIdx = next ? idx + 1 : idx - 1;
-    
-    // Boundary logic
-    if (nextIdx < 0 || nextIdx >= (int)siblings.size()) {
-        if (g_runtime.NavLoop) {
-            nextIdx = (nextIdx < 0) ? (int)siblings.size() - 1 : 0;
-        } else {
-            return L"";
-        }
-    }
-
-    int startIdx = nextIdx;
-    while (true) {
-        const std::wstring& sib = siblings[nextIdx];
-        const bool isContainer = QuickView::IsExistingDirectory(sib.c_str()) || QuickView::IsArchivePath(sib);
-
-        if (isContainer) {
-            FileNavigator tempNav;
-            tempNav.Initialize(sib);
-            if (tempNav.Count() > 0) {
-                return next ? tempNav.First() : tempNav.Last();
-            }
-        } else {
-            return sib;
-        }
-
-        if (next) nextIdx++; else nextIdx--;
-        if (nextIdx < 0 || nextIdx >= (int)siblings.size()) {
-            if (g_runtime.NavLoop) {
-                nextIdx = (nextIdx < 0) ? (int)siblings.size() - 1 : 0;
-            } else {
-                return L"";
-            }
-        }
-        if (nextIdx == startIdx) break;
-    }
-
-    return L"";
-}
-
 FileNavigator::DirectoryScanResult FileNavigator::PerformDirectoryScan() {
     DirectoryScanResult result;
     std::vector<SortEntry> entries;
     if (!CollectFolderEntries(m_watchedDir, entries)) {
         return result; // cancelled
     }
-
-    int sortOrder = g_runtime.SortOrder;
-    bool sortDesc = g_runtime.SortDescending;
-    if (sortOrder == 0) {
-        int mapped = 1;
-        bool mappedDesc = sortDesc;
-        if (ResolveExplorerSortColumn(m_watchedDir, mapped, mappedDesc)) {
-            sortOrder = mapped;
-            sortDesc = mappedDesc;
-        } else {
-            sortOrder = 1;
-        }
-    }
-
-    if (sortOrder == 3) {
-        for (auto& e : entries) {
-            if (ScanCancelled()) return {};
-            FILE* fp = nullptr;
-            _wfopen_s(&fp, e.p.c_str(), L"rb");
-            if (!fp) continue;
-            unsigned char buf[65536];
-            size_t bytes = fread(buf, 1, sizeof(buf), fp);
-            fclose(fp);
-            if (bytes == 0) continue;
-            easyexif::EXIFInfo info;
-            if (info.parseFrom(buf, (unsigned)bytes) == PARSE_EXIF_SUCCESS) {
-                e.exifDate = info.DateTimeOriginal;
-            }
-        }
-    }
-
     if (ScanCancelled()) return {};
-    SortEntries(entries, sortOrder, sortDesc);
+    SortEntries(entries, 0, false, m_watchedDir);
 
-    // [RAW+JPEG Pairing] Same fold as Initialize (watcher rescan path)
-    if (g_config.PairRawJpeg) {
-        std::unordered_set<ImageID> skip;
-        {
-            std::lock_guard<std::mutex> lock(m_verifyMutex);
-            skip = m_verifyUnpaired;
-        }
-        ApplyRawJpegPairing(entries, result.pairedRaws, skip.empty() ? nullptr : &skip);
-    }
-
-    result.files.clear();
-    result.sizes.clear();
+    result.files.reserve(entries.size());
+    result.sizes.reserve(entries.size());
+    result.ids.reserve(entries.size());
     for (const auto& e : entries) {
         result.files.push_back(e.p);
         result.sizes.push_back(e.s);
+        result.ids.push_back(ComputePathHash(e.p));
     }
-
-    result.ids.reserve(result.files.size());
-    for (const auto& f : result.files) {
-        result.ids.push_back(ComputePathHash(f));
-    }
-
     return result;
 }
 
@@ -2390,16 +1273,6 @@ void FileNavigator::WatcherThreadProc() {
         }
         if (cancelled) break;
 
-        // [Ratings] Writing a sidecar creates a file in this very folder, and
-        // rescanning because of our own write would be pure waste: an .xmp is
-        // not in the playlist, so neither the list nor the pairing can change.
-        // The notification carries no file name, so the only usable signal is
-        // that we wrote something a moment ago.
-        const auto selfProbe = s_selfWriteProbe.load(std::memory_order_acquire);
-        if (selfProbe && selfProbe()) {
-            if (!FindNextChangeNotification(hNotify)) break;
-            continue;
-        }
 
         // Materialized playlists rescan; Explorer cursor just refreshes ItemCount.
         if (m_playlistReady.load() || m_needInitialScan.load()) {
@@ -2417,7 +1290,11 @@ void FileNavigator::WatcherThreadProc() {
 }
 
 void FileNavigator::StartDirectoryWatcher(const std::wstring& dirPath) {
+    // StopDirectoryWatcher clears the pending Explorer-bind request; keep the
+    // one the caller just set, or the initial scan/bind never runs.
+    const bool needExplorerBind = m_needExplorerBind.load();
     StopDirectoryWatcher();
+    m_needExplorerBind.store(needExplorerBind);
     m_watchedDir = dirPath;
 
     // Create manual-reset event (initially non-signaled) for graceful shutdown

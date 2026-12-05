@@ -37,8 +37,6 @@ enum class ExtAssocState : uint8_t {
 
 enum class AssocPreset : uint8_t {
     Recommended = 0,
-    AllImages,
-    PhotoAndRaw,
     ClearAll
 };
 
@@ -46,7 +44,7 @@ struct FileAssocOptions {
     std::wstring_view selectedExtsCsv;
     AssocIconStyle iconStyle = AssocIconStyle::SystemNative;
     bool enableContextMenu = false;
-    std::wstring_view contextMenuLabel = L"Open with QuickView";
+    std::wstring_view contextMenuLabel = L"Open with QuickView Lite";
 };
 
 struct FileAssocProbeSummary {

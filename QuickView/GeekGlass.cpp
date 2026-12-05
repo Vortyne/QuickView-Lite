@@ -1,9 +1,8 @@
 #include "pch.h"
 #include "GeekGlass.h"
-#include "EditState.h"
+#include "ThemePalette.h"
 #include <cmath>
 
-extern AppConfig g_config;
 
 namespace QuickView::UI::GeekGlass {
 
@@ -456,12 +455,12 @@ void GeekGlassEngine::DrawGeekGlassToppings(ID2D1RenderTarget* pRT, const GeekGl
     }
 
     // 2. [Geek Upgrade] Gradient Border (Standard Alpha Blend)
-    if (g_config.GlassShowBorders && m_borderBrush && config.strokeWeight > 0.0f) {
+    if (m_borderBrush && config.strokeWeight > 0.0f) {
         pRT->DrawRoundedRectangle(roundedRect, m_borderBrush.Get(), config.strokeWeight);
     }
 
     // 3. [Structural Depth] Inner Bevel (Micro-refraction)
-    if (g_config.GlassShowBorders && m_bevelBrush && config.strokeWeight > 0.0f) {
+    if (m_bevelBrush && config.strokeWeight > 0.0f) {
         
         // Draw slightly inside the main border
         D2D1_ROUNDED_RECT innerRect = roundedRect;
@@ -478,18 +477,17 @@ void GeekGlassEngine::DrawGeekGlassToppings(ID2D1RenderTarget* pRT, const GeekGl
 
 GeekGlassConfig GetGlobalThemeConfig() {
     GeekGlassConfig config;
-    config.enableGeekGlass = g_config.EnableGeekGlass;
-    config.theme = IsLightThemeActive() ? ThemeMode::Light : ThemeMode::Dark;
-    config.blurStandardDeviation = g_config.GlassBlurSigma;
-    config.tintAlpha = g_config.GlassTintAlpha;
-    config.specularOpacity = g_config.GlassSpecularOpacity;
-    config.shadowOpacity = g_config.GlassShadowOpacity;
-    config.opacity = g_config.GlassModalsOpacity / 100.0f;
-    config.tintProfile = g_config.GlassTintProfile;
-    config.customTintColor = D2D1::ColorF(g_config.GlassCustomTintR, g_config.GlassCustomTintG, g_config.GlassCustomTintB);
+    config.enableGeekGlass = true;
+    config.theme = QuickView::UI::Theme::ResolveEffectiveLightTheme() ? ThemeMode::Light : ThemeMode::Dark;
+    config.blurStandardDeviation = 3.0f;
+    config.tintAlpha = 0.65f;
+    config.specularOpacity = 0.15f;
+    config.shadowOpacity = 0.45f;
+    config.opacity = 0.55f;
+    config.tintProfile = 0;
     config.cornerRadius = 8.0f;
     config.track = RenderTrack::TrackA_CommandList;
-    config.strokeWeight = g_config.GetVectorStrokeWeight();
+    config.strokeWeight = 1.5f;
     return config;
 }
 

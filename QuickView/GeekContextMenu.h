@@ -246,6 +246,7 @@ private:
     ComPtr<ID2D1SolidColorBrush> m_dimBrush;
     ComPtr<ID2D1SolidColorBrush> m_disabledBrush;
     ComPtr<ID2D1SolidColorBrush> m_hoverBrush;
+    ComPtr<ID2D1SolidColorBrush> m_hoverOutlineBrush;
     ComPtr<ID2D1SolidColorBrush> m_dangerBrush;
     ComPtr<ID2D1SolidColorBrush> m_accentBrush;
     ComPtr<ID2D1SolidColorBrush> m_sepBrush;
@@ -295,7 +296,7 @@ private:
     // --- Static ---
     static std::unique_ptr<GeekContextMenu> s_root;
     static bool s_classRegistered;
-    static constexpr wchar_t CLASS_NAME[] = L"QuickView_GeekMenu";
+    static constexpr wchar_t CLASS_NAME[] = L"QuickViewLite_GeekMenu";
 
     // Layout constants (logical px / DIPs, multiplied by m_scale at runtime for HWND size)
     static constexpr float MENU_WIDTH   = 280.0f;

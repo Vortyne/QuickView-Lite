@@ -81,6 +81,7 @@ public:
     // winW/H: Window Viewport Size
     // panX/Y: Screen Space Panning Offsets
     HRESULT UpdateTransformMatrix(VisualState vs, float winW, float winH, float zoom, float panX, float panY);
+    float ViewportCenterY() const { return (m_viewportH > 0.0f ? m_viewportH : (float)m_height) * 0.5f; }
     
     // ===== UI Layer Drawing =====
     ID2D1DeviceContext* BeginLayerUpdate(UILayer layer, const RECT* dirtyRect = nullptr);
@@ -116,7 +117,7 @@ public:
     void SetWebViewProxyOpacity(float opacity);
     
     // Background management
-    HRESULT UpdateBackground(float width, float height, const D2D1_COLOR_F& bgColor, bool showGrid);
+    HRESULT UpdateBackground(float width, float height, const D2D1_COLOR_F& bgColor);
     
     // Legacy compatibility
     ID2D1DeviceContext* BeginUIUpdate(const RECT* dirtyRect = nullptr) {
@@ -224,6 +225,7 @@ private:
     HWND m_hwnd = nullptr;
     UINT m_width = 0;
     UINT m_height = 0;
+    float m_viewportH = 0.0f; // image viewport height (window minus a docked bar); 0 = full window
 
     // DComp Device (V2 for Visual3 support)
     ComPtr<IDCompositionDesktopDevice> m_device;
@@ -293,11 +295,8 @@ private:
 
     // Background State Tracking (to avoid redundant redraws)
     D2D1_COLOR_F m_lastBgColor = { -1.0f, -1.0f, -1.0f, -1.0f };
-    bool m_lastBgGrid = false;
     UINT m_lastBgW = 0;
     UINT m_lastBgH = 0;
-    float m_lastGalleryH = -1.0f;
-    bool m_lastSpotlight = false;
 
     // State tracking for Drift Compensation and Glass rendering
     float m_currentScale = 1.0f;

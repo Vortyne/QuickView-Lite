@@ -30,14 +30,14 @@ namespace QuickView {
 
 namespace {
 
-constexpr wchar_t kLegacyImageProgId[]      = L"QuickView.Image";
-constexpr wchar_t kProgIdPrefix[]           = L"QuickView.";
-constexpr wchar_t kApplicationsKey[]        = L"Software\\Classes\\Applications\\QuickView.exe";
-constexpr wchar_t kCapabilitiesKey[]        = L"Software\\QuickView\\Capabilities";
-constexpr wchar_t kCapabilitiesAssocKey[]   = L"Software\\QuickView\\Capabilities\\FileAssociations";
+constexpr wchar_t kLegacyImageProgId[]      = L"QuickViewLite.Image";
+constexpr wchar_t kProgIdPrefix[]           = L"QuickViewLite.";
+constexpr wchar_t kApplicationsKey[]        = L"Software\\Classes\\Applications\\QuickViewLite.exe";
+constexpr wchar_t kCapabilitiesKey[]        = L"Software\\QuickViewLite\\Capabilities";
+constexpr wchar_t kCapabilitiesAssocKey[]   = L"Software\\QuickViewLite\\Capabilities\\FileAssociations";
 constexpr wchar_t kRegisteredAppsKey[]      = L"Software\\RegisteredApplications";
-constexpr wchar_t kContextMenuSubKey[]      = L"QuickViewOpen";
-constexpr wchar_t kImageAssocShellKey[]     = L"Software\\Classes\\SystemFileAssociations\\image\\shell\\QuickViewOpen";
+constexpr wchar_t kContextMenuSubKey[]      = L"QuickViewLiteOpen";
+constexpr wchar_t kImageAssocShellKey[]     = L"Software\\Classes\\SystemFileAssociations\\image\\shell\\QuickViewLiteOpen";
 constexpr wchar_t kViewerChildArg[]         = L"--viewer-child";
 constexpr wchar_t kFgCallerArg[]            = L"--fg-caller";
 constexpr wchar_t kCleanupPidArg[]          = L"--cleanup-pid";
@@ -47,112 +47,38 @@ struct ExtMetaEntry {
     const wchar_t* description;
 };
 
-// Compile-time contiguous DOD lookup table for friendly type names in Windows Explorer.
-constexpr std::array<ExtMetaEntry, 95> kExtMetadataTable = {{
-    // Standard (12)
+// Friendly type names shown in Windows Explorer, in the same order as ALL_ASSOCIABLE_EXTENSIONS.
+constexpr std::array<ExtMetaEntry, 21> kExtMetadataTable = {{
     { L".jpg",   L"JPEG Image" },
     { L".jpeg",  L"JPEG Image" },
     { L".jpe",   L"JPEG Image" },
     { L".jfif",  L"JPEG File Interchange Image" },
     { L".png",   L"PNG Image" },
+    { L".apng",  L"Animated PNG Image" },
     { L".bmp",   L"Bitmap Image" },
     { L".dib",   L"Device Independent Bitmap" },
     { L".gif",   L"GIF Animation / Image" },
+    { L".webp",  L"WebP Image" },
+    { L".avif",  L"AVIF Image" },
+    { L".avifs", L"AVIF Image Sequence" },
+    { L".jxl",   L"JPEG XL Image" },
     { L".tif",   L"TIFF Image" },
     { L".tiff",  L"TIFF Image" },
-    { L".ico",   L"Windows Icon" },
-    { L".cur",   L"Windows Cursor" },
-    // Web / Modern (9)
-    { L".webp",  L"WebP Image" },
-    { L".avif",  L"AV1 Image (AVIF)" },
-    { L".avifs", L"AVIF Image Sequence" },
+    { L".ico",   L"Icon" },
+    { L".cur",   L"Cursor" },
     { L".heic",  L"HEIC Image" },
     { L".heif",  L"HEIF Image" },
-    { L".svg",   L"Scalable Vector Graphics" },
-    { L".svgz",  L"Compressed SVG Graphics" },
-    { L".jxl",   L"JPEG XL Image" },
-    { L".apng",  L"Animated PNG Image" },
-    // Pro / Legacy (25)
-    { L".exr",   L"OpenEXR HDR Image" },
-    { L".hdr",   L"Radiance HDR Image" },
-    { L".pic",   L"Radiance PIC Image" },
-    { L".psd",   L"Adobe Photoshop Document" },
-    { L".psb",   L"Adobe Photoshop Large Document" },
-    { L".tga",   L"Truevision TGA Image" },
-    { L".icb",   L"Truevision ICB Image" },
-    { L".vda",   L"Truevision VDA Image" },
-    { L".vst",   L"Truevision Vista Image" },
-    { L".pcx",   L"PCX Paintbrush Image" },
-    { L".qoi",   L"Quite OK Image (QOI)" },
-    { L".wbmp",  L"Wireless Bitmap Image" },
-    { L".pam",   L"Portable Arbitrary Map" },
-    { L".pbm",   L"Portable Bitmap Image" },
-    { L".pgm",   L"Portable Graymap Image" },
-    { L".ppm",   L"Portable Pixmap Image" },
-    { L".pnm",   L"Portable Anymap Image" },
-    { L".wdp",   L"Windows Media Photo" },
-    { L".hdp",   L"HD Photo Image" },
-    { L".jxr",   L"JPEG XR Image" },
-    { L".hif",   L"Camera HEIF Image" },
-    { L".wmf",   L"Windows Metafile" },
-    { L".emf",   L"Enhanced Metafile" },
-    { L".wmz",   L"Compressed Windows Metafile" },
-    { L".emz",   L"Compressed Enhanced Metafile" },
-    // Camera RAW (22)
-    { L".arw",   L"Sony Alpha RAW Image" },
-    { L".cr2",   L"Canon RAW 2 Image" },
-    { L".cr3",   L"Canon RAW 3 Image" },
-    { L".crw",   L"Canon CIFF RAW Image" },
-    { L".dng",   L"Adobe Digital Negative" },
-    { L".nef",   L"Nikon Electronic Format RAW" },
-    { L".orf",   L"Olympus RAW Image" },
-    { L".raf",   L"Fujifilm RAW Image" },
-    { L".rw2",   L"Panasonic RAW Image" },
-    { L".srw",   L"Samsung RAW Image" },
-    { L".x3f",   L"Sigma X3F RAW Image" },
-    { L".mrw",   L"Minolta RAW Image" },
-    { L".mos",   L"Leaf MOS RAW Image" },
-    { L".kdc",   L"Kodak RAW Image" },
-    { L".dcr",   L"Kodak Digital Camera RAW" },
-    { L".sr2",   L"Sony SR2 RAW Image" },
-    { L".pef",   L"Pentax Electronic File" },
-    { L".erf",   L"Epson RAW Image" },
-    { L".3fr",   L"Hasselblad 3F RAW Image" },
-    { L".mef",   L"Mamiya RAW Image" },
-    { L".nrw",   L"Nikon Coolpix RAW" },
-    { L".raw",   L"Camera RAW Image" },
-    // Extended RAW (21)
-    { L".ari",   L"ARRI Alexa RAW Image" },
-    { L".bay",   L"Casio Bayer RAW Image" },
-    { L".braw",  L"Blackmagic RAW Image" },
-    { L".cap",   L"Phase One Capture RAW" },
-    { L".data",  L"Raw Sensor Data Image" },
-    { L".dcs",   L"Kodak DCS RAW Image" },
-    { L".drf",   L"Kodak DRF RAW Image" },
-    { L".eip",   L"Phase One Enhanced Image" },
-    { L".fff",   L"Hasselblad / Imacon RAW" },
-    { L".gpr",   L"GoPro RAW Image" },
-    { L".iiq",   L"Phase One IIQ RAW Image" },
-    { L".k25",   L"Kodak DC25 RAW Image" },
-    { L".mdc",   L"Minolta RD175 RAW Image" },
-    { L".obm",   L"Olympus OBM RAW Image" },
-    { L".ptx",   L"Pentax PTX RAW Image" },
-    { L".pxn",   L"Logitech Fotoman RAW" },
-    { L".r3d",   L"RED Digital Cinema RAW" },
-    { L".rwl",   L"Leica RAW Image" },
-    { L".rwz",   L"Rawzor Compressed RAW" },
-    { L".srf",   L"Sony SRF RAW Image" },
-    { L".sti",   L"Sinar CaptureShop RAW" },
-    // Archives & Documents (6)
-    { L".cbz",   L"Comic Book ZIP Archive" },
-    { L".zip",   L"ZIP Image Archive" },
-    { L".cbr",   L"Comic Book RAR Archive" },
-    { L".rar",   L"RAR Image Archive" },
-    { L".pdf",   L"PDF Document" },
-    { L".ai",    L"Adobe Illustrator Document" }
+    { L".hif",   L"HEIF Image" },
+    { L".webm",  L"WebM Video" }
 }};
 
-static_assert(kExtMetadataTable.size() == ALL_ASSOCIABLE_EXTENSIONS.size(),
+consteval bool MetadataTableMatchesExtensions() {
+    for (std::size_t i = 0; i < kExtMetadataTable.size(); ++i) {
+        if (kExtMetadataTable[i].ext != ALL_ASSOCIABLE_EXTENSIONS[i]) return false;
+    }
+    return true;
+}
+static_assert(kExtMetadataTable.size() == ALL_ASSOCIABLE_EXTENSIONS.size() && MetadataTableMatchesExtensions(),
     "kExtMetadataTable must stay in 1:1 sync with ALL_ASSOCIABLE_EXTENSIONS");
 
 bool DefaultWin32PathExists(std::wstring_view path) {
@@ -312,7 +238,7 @@ void SafeRegDeleteValue(HKEY hRoot, const wchar_t* subKey, const wchar_t* valueN
 
 // Removes all occurrences of legacy QuickView.Image and cleans per-extension remnants if requested.
 void CleanupLegacyImageProgId(bool& modified) {
-    SafeRegDeleteTree(HKEY_CURRENT_USER, L"Software\\Classes\\QuickView.Image", modified);
+    SafeRegDeleteTree(HKEY_CURRENT_USER, L"Software\\Classes\\QuickViewLite.Image", modified);
     for (const auto& ext : ALL_ASSOCIABLE_EXTENSIONS) {
         std::wstring extStr(ext);
         std::wstring owpKey = L"Software\\Classes\\" + extStr + L"\\OpenWithProgids";
@@ -360,21 +286,10 @@ void RemoveContextMenuForAll(bool& modified) {
 }
 
 bool IsPerExtContextMenuNeeded(std::wstring_view ext) {
-    // Windows built-in SystemFileAssociations\image covers standard web/raster extensions,
-    // while RAWs, PSD, EXR, QOI, archives need explicit per-extension entries for context menu coverage.
-    AssocExtCategory cat = GetCategoryOfExtension(ext);
-    return cat == AssocExtCategory::ProLegacy ||
-           cat == AssocExtCategory::CameraRaw ||
-           cat == AssocExtCategory::ExtendedRaw ||
-           cat == AssocExtCategory::Archive ||
+    // Windows' built-in SystemFileAssociations\image covers JPEG/PNG/BMP/GIF/TIFF/ICO;
+    // the newer formats and WebM need explicit per-extension context menu entries.
+    return GetCategoryOfExtension(ext) != AssocExtCategory::Standard ||
            ExtEqualsIgnoreCase(ext, L".webp") ||
-           ExtEqualsIgnoreCase(ext, L".avif") ||
-           ExtEqualsIgnoreCase(ext, L".avifs") ||
-           ExtEqualsIgnoreCase(ext, L".heic") ||
-           ExtEqualsIgnoreCase(ext, L".heif") ||
-           ExtEqualsIgnoreCase(ext, L".jxl") ||
-           ExtEqualsIgnoreCase(ext, L".svg") ||
-           ExtEqualsIgnoreCase(ext, L".svgz") ||
            ExtEqualsIgnoreCase(ext, L".apng");
 }
 
@@ -446,8 +361,7 @@ bool IsProgIdOwnedByQuickView(std::wstring_view progId, std::wstring_view curren
     if (!owned && !exePath.empty()) {
         std::wstring regCmd;
         if (RegReadStringValue(HKEY_CLASSES_ROOT, (progIdStr + L"\\shell\\open\\command").c_str(), nullptr, regCmd)) {
-            if (ContainsIgnoreCase(regCmd, exePath) ||
-                ContainsIgnoreCase(regCmd, L"VivorLoong.QuickView-FastFileViewer"))
+            if (ContainsIgnoreCase(regCmd, exePath)) // only this exe, never the full QuickView
             {
                 owned = true;
             }
@@ -639,13 +553,7 @@ int CountCategoryInCsv(std::wstring_view csv, AssocExtCategory cat) {
 }
 
 std::wstring GetPresetCsv(AssocPreset preset) {
-    switch (preset) {
-        case AssocPreset::Recommended: return GetRecommendedAssocExtensionsString();
-        case AssocPreset::AllImages:   return GetAllImagesAssocExtensionsString();
-        case AssocPreset::PhotoAndRaw: return GetPhotoAndRawAssocExtensionsString();
-        case AssocPreset::ClearAll:    return {};
-        default:                       return {};
-    }
+    return (preset == AssocPreset::ClearAll) ? std::wstring{} : GetRecommendedAssocExtensionsString();
 }
 
 const wchar_t* GetExtensionTypeDescription(std::wstring_view ext) {
@@ -654,7 +562,7 @@ const wchar_t* GetExtensionTypeDescription(std::wstring_view ext) {
             return entry.description;
         }
     }
-    return L"QuickView Image";
+    return L"QuickView Lite Image";
 }
 
 std::wstring GetExtensionNativeIcon(std::wstring_view ext, std::wstring_view sysDir) {
@@ -671,26 +579,15 @@ std::wstring GetExtensionNativeIcon(std::wstring_view ext, std::wstring_view sys
     if (ExtEqualsIgnoreCase(ext, L".tif") || ExtEqualsIgnoreCase(ext, L".tiff")) {
         return base + L"\\imageres.dll,-122";
     }
-    if (IsDocumentExtension(ext)) {
-        return base + L"\\imageres.dll,-19";
-    }
-    if (IsArchiveExtension(ext)) {
-        return base + L"\\imageres.dll,-174";
+    if (IsVideoExtension(ext)) {
+        return base + L"\\imageres.dll,-23";
     }
     return base + L"\\imageres.dll,-72";
 }
 
 bool ShouldIncludeExtInContextMenu(std::wstring_view ext, bool isSelectedInAssoc) {
-    // Plain archive containers (.zip/.rar) and documents (.pdf/.ai) are only given a context menu entry when the user explicitly opts in,
-    // avoiding menu clutter. All image/RAW formats and comic archives (.cbz/.cbr)
-    // always receive context menu support when Explorer context menu integration is enabled.
-    if (SameExtNormalized(ext, L".zip") || SameExtNormalized(ext, L".rar") ||
-        IsDocumentExtension(ext)) {
-        return isSelectedInAssoc;
-    }
-    return IsAssociableExtension(ext) ||
-           SameExtNormalized(ext, L".cbz") ||
-           SameExtNormalized(ext, L".cbr");
+    (void)isSelectedInAssoc;
+    return IsAssociableExtension(ext);
 }
 
 std::wstring BuildDefaultAppsSettingsUri(bool isWin11, bool isPackaged, std::wstring_view aumid) {
@@ -700,7 +597,7 @@ std::wstring BuildDefaultAppsSettingsUri(bool isWin11, bool isPackaged, std::wst
                 ? (L"ms-settings:defaultapps?registeredAUMID=" + UrlEncodeQueryValue(aumid))
                 : L"ms-settings:defaultapps";
         }
-        return L"ms-settings:defaultapps?registeredAppUser=QuickView";
+        return L"ms-settings:defaultapps?registeredAppUser=QuickViewLite";
     }
     // Windows 10 opens the Settings -> Default Apps page (Photo Viewer one-click selector)
     // because legacy LaunchAdvancedAssociationUI silently no-ops on Win10 1803+.
@@ -742,7 +639,7 @@ bool IsFileAssociationSyncNeeded(const FileAssocOptions& opts, std::wstring_view
     if (exePath.empty() || SystemInfo::IsPackagedApp()) return false;
 
     // 1. Always migrate away from legacy QuickView.Image pollution.
-    if (RegKeyExists(HKEY_CURRENT_USER, L"Software\\Classes\\QuickView.Image")) {
+    if (RegKeyExists(HKEY_CURRENT_USER, L"Software\\Classes\\QuickViewLite.Image")) {
         return true;
     }
 
@@ -755,7 +652,7 @@ bool IsFileAssociationSyncNeeded(const FileAssocOptions& opts, std::wstring_view
     const std::wstring exePathStr(exePath);
     const std::wstring expectedCtxIcon = exePathStr + L",0";
     const std::wstring_view expectedCtxLabel = opts.contextMenuLabel.empty()
-        ? std::wstring_view(L"Open with QuickView")
+        ? std::wstring_view(L"Open with QuickView Lite")
         : opts.contextMenuLabel;
 
     // 2. Check Context Menu parity (both generic image handler and per-extension keys).
@@ -773,16 +670,16 @@ bool IsFileAssociationSyncNeeded(const FileAssocOptions& opts, std::wstring_view
     if (anySelected) {
         std::wstring appCmd;
         if (!RegReadStringValue(HKEY_CURRENT_USER,
-                L"Software\\Classes\\Applications\\QuickView.exe\\shell\\open\\command", nullptr, appCmd) ||
+                L"Software\\Classes\\Applications\\QuickViewLite.exe\\shell\\open\\command", nullptr, appCmd) ||
             !IsCommandLineTemplateValid(appCmd, exePath))
         {
             return true;
         }
-        if (!RegHasValue(HKEY_CURRENT_USER, kRegisteredAppsKey, L"QuickView")) {
+        if (!RegHasValue(HKEY_CURRENT_USER, kRegisteredAppsKey, L"QuickViewLite")) {
             return true;
         }
     } else {
-        if (RegHasValue(HKEY_CURRENT_USER, kRegisteredAppsKey, L"QuickView") ||
+        if (RegHasValue(HKEY_CURRENT_USER, kRegisteredAppsKey, L"QuickViewLite") ||
             RegKeyExists(HKEY_CURRENT_USER, kCapabilitiesKey) ||
             RegKeyExists(HKEY_CURRENT_USER, kApplicationsKey))
         {
@@ -892,7 +789,7 @@ bool SyncFileAssociations(const FileAssocOptions& opts, std::wstring_view exePat
             // Capabilities & SupportedTypes
             SafeRegWriteString(HKEY_CURRENT_USER, kCapabilitiesAssocKey, extStr.c_str(), progId, modified);
             SafeRegWriteEmptyString(HKEY_CURRENT_USER,
-                L"Software\\Classes\\Applications\\QuickView.exe\\SupportedTypes", extStr.c_str(), modified);
+                L"Software\\Classes\\Applications\\QuickViewLite.exe\\SupportedTypes", extStr.c_str(), modified);
         } else {
             // Cleanly retract unchecked extension
             SafeRegDeleteTree(HKEY_CURRENT_USER, progKey.c_str(), modified);
@@ -907,28 +804,28 @@ bool SyncFileAssociations(const FileAssocOptions& opts, std::wstring_view exePat
 
             SafeRegDeleteValue(HKEY_CURRENT_USER, kCapabilitiesAssocKey, extStr.c_str(), modified);
             SafeRegDeleteValue(HKEY_CURRENT_USER,
-                L"Software\\Classes\\Applications\\QuickView.exe\\SupportedTypes", extStr.c_str(), modified);
+                L"Software\\Classes\\Applications\\QuickViewLite.exe\\SupportedTypes", extStr.c_str(), modified);
         }
     }
 
     // 3. Applications & Capabilities top-level identity
     if (anySelected) {
-        SafeRegWriteString(HKEY_CURRENT_USER, kApplicationsKey, L"FriendlyAppName", L"QuickView", modified);
+        SafeRegWriteString(HKEY_CURRENT_USER, kApplicationsKey, L"FriendlyAppName", L"QuickView Lite", modified);
         SafeRegWriteString(HKEY_CURRENT_USER,
-            L"Software\\Classes\\Applications\\QuickView.exe\\shell\\open\\command", nullptr, cmd, modified);
+            L"Software\\Classes\\Applications\\QuickViewLite.exe\\shell\\open\\command", nullptr, cmd, modified);
 
-        SafeRegWriteString(HKEY_CURRENT_USER, kCapabilitiesKey, L"ApplicationDescription", L"QuickView Image Viewer", modified);
-        SafeRegWriteString(HKEY_CURRENT_USER, kCapabilitiesKey, L"ApplicationName", L"QuickView", modified);
-        SafeRegWriteString(HKEY_CURRENT_USER, kRegisteredAppsKey, L"QuickView", kCapabilitiesKey, modified);
+        SafeRegWriteString(HKEY_CURRENT_USER, kCapabilitiesKey, L"ApplicationDescription", L"QuickView Lite Image Viewer", modified);
+        SafeRegWriteString(HKEY_CURRENT_USER, kCapabilitiesKey, L"ApplicationName", L"QuickView Lite", modified);
+        SafeRegWriteString(HKEY_CURRENT_USER, kRegisteredAppsKey, L"QuickViewLite", kCapabilitiesKey, modified);
     } else {
         SafeRegDeleteTree(HKEY_CURRENT_USER, kApplicationsKey, modified);
         SafeRegDeleteTree(HKEY_CURRENT_USER, kCapabilitiesKey, modified);
-        SafeRegDeleteValue(HKEY_CURRENT_USER, kRegisteredAppsKey, L"QuickView", modified);
+        SafeRegDeleteValue(HKEY_CURRENT_USER, kRegisteredAppsKey, L"QuickViewLite", modified);
     }
 
     // 4. Optional Explorer Context Menu ("Open with QuickView")
     if (opts.enableContextMenu) {
-        std::wstring_view label = opts.contextMenuLabel.empty() ? std::wstring_view(L"Open with QuickView") : opts.contextMenuLabel;
+        std::wstring_view label = opts.contextMenuLabel.empty() ? std::wstring_view(L"Open with QuickView Lite") : opts.contextMenuLabel;
         WriteContextMenuForKey(kImageAssocShellKey, label, exePathStr, cmd, modified);
 
         for (size_t i = 0; i < ALL_ASSOCIABLE_EXTENSIONS.size(); ++i) {
@@ -959,7 +856,7 @@ void UnregisterAllAssociations() {
     CleanupLegacyImageProgId(modified);
     SafeRegDeleteTree(HKEY_CURRENT_USER, kApplicationsKey, modified);
     SafeRegDeleteTree(HKEY_CURRENT_USER, kCapabilitiesKey, modified);
-    SafeRegDeleteValue(HKEY_CURRENT_USER, kRegisteredAppsKey, L"QuickView", modified);
+    SafeRegDeleteValue(HKEY_CURRENT_USER, kRegisteredAppsKey, L"QuickViewLite", modified);
     RemoveContextMenuForAll(modified);
 
     for (const auto& ext : ALL_ASSOCIABLE_EXTENSIONS) {
@@ -990,9 +887,9 @@ FileAssocProbeSummary ProbeFileAssociations(std::wstring_view selectedExtsCsv, s
     std::vector<ProgIdOwnerCacheEntry> ownerCache;
     ownerCache.reserve(16);
 
-    if (!isPackaged && !exePath.empty() && RegKeyExists(HKEY_CURRENT_USER, L"Software\\Classes\\QuickView.Image")) {
+    if (!isPackaged && !exePath.empty() && RegKeyExists(HKEY_CURRENT_USER, L"Software\\Classes\\QuickViewLite.Image")) {
         std::wstring legacyCmd;
-        if (RegReadStringValue(HKEY_CURRENT_USER, L"Software\\Classes\\QuickView.Image\\shell\\open\\command", nullptr, legacyCmd) &&
+        if (RegReadStringValue(HKEY_CURRENT_USER, L"Software\\Classes\\QuickViewLite.Image\\shell\\open\\command", nullptr, legacyCmd) &&
             !IsCommandLineTemplateValid(legacyCmd, exePath))
         {
             summary.hasBrokenCommand = true;
@@ -1075,7 +972,7 @@ FileAssocProbeSummary ProbeFileAssociations(std::wstring_view selectedExtsCsv, s
 
 bool OpenSystemDefaultAppsSettings() {
     const bool isPackaged = SystemInfo::IsPackagedApp();
-    if (!isPackaged && !RegHasValue(HKEY_CURRENT_USER, kRegisteredAppsKey, L"QuickView")) {
+    if (!isPackaged && !RegHasValue(HKEY_CURRENT_USER, kRegisteredAppsKey, L"QuickViewLite")) {
         // Ensure QuickView is registered in Capabilities before opening the Windows Default Apps page.
         const std::wstring recommendedCsv = GetRecommendedAssocExtensionsString();
         FileAssocOptions fallbackOpts;

@@ -2,15 +2,11 @@
 #include "DisplayColorInfo.h"
 #include <dxgi1_6.h>
 #include <cmath>
-#include "EditState.h"
 
-extern AppConfig g_config;
 
-#include "QuickViewETW.h"
 #include <icm.h>
 #include <cstdlib>
 
-static constexpr const char* CURRENT_MODULE = "DisplayColorInfo";
 
 #include <array>
 #include <mutex>
@@ -181,10 +177,6 @@ float DisplayColorState::GetEffectivePeakNits(float peakNitsOverride) const {
         source = "SafetyFallback_1000";
     }
 
-    QV_LOG("EffectivePeakLuminance",
-        TraceLoggingFloat32(peak, "PeakNits"),
-        TraceLoggingString(source, "Source")
-    );
 
     return peak;
 }
@@ -216,9 +208,8 @@ bool DisplayColorInfo::Refresh(HWND hwnd, bool forceHdrSimulation) {
         nextState.advancedColorSupported = true;
         nextState.colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
 
-        // Use the manual override from settings if available, otherwise default to a 1000 nit simulation.
-        float simulatedPeak = ::g_config.HdrPeakNitsOverride > 0.0f ? ::g_config.HdrPeakNitsOverride : 1000.0f;
-        
+        const float simulatedPeak = 1000.0f;
+
         nextState.maxLuminanceNits = simulatedPeak;
         nextState.maxFullFrameLuminanceNits = simulatedPeak;
     }
@@ -398,11 +389,6 @@ bool DisplayColorInfo::QueryForMonitor(HMONITOR monitor, DisplayColorState* stat
             float iccPeakNits = QueryIccPeakLuminance(stateOut->gdiDeviceName);
             
             // Log the multi-tier detection results via ETW
-            QV_LOG("HardwareLuminancePipeline",
-                TraceLoggingFloat32(winrtMaxNits, "Level1_WinRT"),
-                TraceLoggingFloat32(dxgiPeak, "Level2_DXGI"),
-                TraceLoggingFloat32(iccPeakNits, "Level3_ICC")
-            );
 
             // Tier 1: OS Advanced Color Info (Highest precision for HDR)
             if (hasWinRT && winrtMaxNits > 0.0f) {

@@ -1,9 +1,10 @@
 {
-  "name": "quickview",
-  "version-string": "2.0.0",
+  "name": "quickview-lite",
+  "version-string": "1.0.0",
   "dependencies": [
     {
       "name": "libjpeg-turbo",
+      "default-features": false,
       "features": [
         "turbojpeg"
       ]
@@ -12,8 +13,7 @@
       "name": "libwebp",
       "default-features": false,
       "features": [
-        "simd",
-        "libwebpmux"
+        "simd"
       ]
     },
     {
@@ -24,10 +24,16 @@
       ]
     },
     "libjxl",
-    "libraw",
+    {
+      "name": "libvpx",
+      "features": [
+        "highbitdepth"
+      ]
+    },
+    "libwebm",
+    "libyuv",
     "zlib",
-    "highway",
-    "gtest"
+    "highway"
   ],
   "builtin-baseline": "2f8bf7a5bad48aaef99d80b221fca712f016ab8f"
 }
