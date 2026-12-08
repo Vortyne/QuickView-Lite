@@ -84,10 +84,9 @@ public:
         const mkvparser::VideoTrack* video = nullptr;
         for (unsigned long i = 0; i < tracks->GetTracksCount(); ++i) {
             const mkvparser::Track* track = tracks->GetTrackByIndex(i);
-            if (track && track->GetType() == mkvparser::Track::kVideo) {
-                video = static_cast<const mkvparser::VideoTrack*>(track);
-                break;
-            }
+            if (!track) continue;
+            if (track->GetType() == mkvparser::Track::kAudio) m_hasAudio = true;
+            else if (!video && track->GetType() == mkvparser::Track::kVideo) video = static_cast<const mkvparser::VideoTrack*>(track);
         }
         if (!video || !video->GetCodecId()) return false;
 
@@ -138,6 +137,7 @@ public:
 
     // Always played through the animation path, even a one-frame clip.
     bool IsAnimated() const override { return !m_frames.empty(); }
+    bool HasAudio() const override { return m_hasAudio; }
 
 private:
     void IndexFrames(long long trackNumber) {
@@ -399,6 +399,7 @@ private:
     size_t m_next = 0;
 
     VideoCodec m_codec = VideoCodec::None;
+    bool m_hasAudio = false;
     vpx_codec_ctx_t m_vpx{};
     bool m_vpxOpen = false;
     vpx_image_t* m_vpxImage = nullptr;

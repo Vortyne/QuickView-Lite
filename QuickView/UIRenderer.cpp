@@ -639,6 +639,10 @@ UIRenderer::PlaybackLayout UIRenderer::GetPlaybackLayout() const {
         // Counter on the button row, right-aligned with the end of the seek bar.
         L.counter = D2D1::RectF(L.track.right - counterW, btnTop, L.track.right, btnTop + btn);
         if (L.counter.left < L.next.right + 8.0f * s) L.counter = D2D1_RECT_F{};
+        if (m_animState.HasAudio) {
+            L.audio = D2D1::RectF(L.track.left, btnTop, L.track.left + btn, btnTop + btn);
+            if (L.audio.right > L.prev.left - 8.0f * s) L.audio = D2D1_RECT_F{};
+        }
         L.visible = (L.track.right - L.track.left) > 20.0f * s;
         return L;
     }
@@ -649,6 +653,10 @@ UIRenderer::PlaybackLayout UIRenderer::GetPlaybackLayout() const {
     L.play = D2D1::RectF(x, L.bar.top, x + btn, L.bar.bottom); x += btn;
     L.next = D2D1::RectF(x, L.bar.top, x + btn, L.bar.bottom); x += btn + 10.0f * s;
     float trackRight = L.bar.right - 14.0f * s;
+    if (m_animState.HasAudio && trackRight - btn - x >= 80.0f * s) {
+        L.audio = D2D1::RectF(L.bar.right - 4.0f * s - btn, L.bar.top, L.bar.right - 4.0f * s, L.bar.bottom);
+        trackRight = L.audio.left - 4.0f * s;
+    }
     if (trackRight - counterW - 12.0f * s - x >= 60.0f * s) {
         L.counter = D2D1::RectF(trackRight - counterW, L.bar.top, trackRight, L.bar.bottom);
         trackRight = L.counter.left - 12.0f * s;
@@ -669,6 +677,7 @@ UIRenderer::PlaybackHit UIRenderer::HitTestPlayback(float x, float y) const {
     if (PtIn(L.prev, x, y)) return PlaybackHit::Prev;
     if (PtIn(L.play, x, y)) return PlaybackHit::PlayPause;
     if (PtIn(L.next, x, y)) return PlaybackHit::Next;
+    if (PtIn(L.audio, x, y)) return PlaybackHit::Audio;
     // Generous grab area: the whole row height around the thin track.
     if (x >= L.track.left - 6.0f * m_uiScale && x <= L.track.right + 6.0f * m_uiScale &&
         y >= L.track.top - 2.0f * m_uiScale && y <= L.track.bottom + 2.0f * m_uiScale) return PlaybackHit::Track;
@@ -781,6 +790,63 @@ void UIRenderer::DrawPlaybackBar(ID2D1DeviceContext* dc) {
         dc->DrawText(text.c_str(), (UINT32)text.size(), m_panelFormat.Get(),
                      D2D1::RectF(x, L.counter.top, x + w + 1.0f, L.counter.bottom), fg.Get());
     }
+
+    // Sound-track icon: a speaker with two waves. Videos always play silently.
+    if (L.audio.right > L.audio.left) {
+        const auto c = center(L.audio);
+        const float k = 1.15f * s;
+        fillPoly({ D2D1::Point2F(c.x - 7.0f * k, c.y - 2.5f * k), D2D1::Point2F(c.x - 4.0f * k, c.y - 2.5f * k),
+                   D2D1::Point2F(c.x + 0.5f * k, c.y - 6.5f * k), D2D1::Point2F(c.x + 0.5f * k, c.y + 6.5f * k),
+                   D2D1::Point2F(c.x - 4.0f * k, c.y + 2.5f * k), D2D1::Point2F(c.x - 7.0f * k, c.y + 2.5f * k) });
+        if (factory) {
+            for (const float r : { 3.5f * k, 7.0f * k }) {
+                ComPtr<ID2D1PathGeometry> arc;
+                ComPtr<ID2D1GeometrySink> sink;
+                if (FAILED(factory->CreatePathGeometry(&arc)) || FAILED(arc->Open(&sink))) break;
+                const float a = 0.80f; // half-angle of each wave, radians
+                const float ox = c.x + 1.0f * k;
+                sink->BeginFigure(D2D1::Point2F(ox + r * std::cos(a), c.y - r * std::sin(a)), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(ox + r * std::cos(a), c.y + r * std::sin(a)), D2D1::SizeF(r, r), 0.0f,
+                                              D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                sink->Close();
+                dc->DrawGeometry(arc.Get(), fg.Get(), 1.5f * s);
+            }
+        }
+        if (m_audioHover) DrawAudioNote(dc, L.audio);
+    }
+}
+
+// The note shown while the pointer is over the sound-track icon.
+void UIRenderer::DrawAudioNote(ID2D1DeviceContext* dc, const D2D1_RECT_F& icon) {
+    if (!m_dwriteFactory) return;
+    const float s = m_uiScale;
+    const bool light = QuickView::UI::Theme::ResolveEffectiveLightTheme();
+    static constexpr wchar_t kNote[] = L"This video has sound. QuickView Lite plays videos without sound.";
+    ComPtr<IDWriteTextFormat> fmt;
+    m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                                      DWRITE_FONT_STRETCH_NORMAL, 12.5f * s, L"", &fmt);
+    if (!fmt) return;
+    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    const UINT32 len = (UINT32)(std::size(kNote) - 1);
+    const float tw = std::ceil(MeasureTextWidth(std::wstring_view(kNote, len), fmt.Get()));
+    const float padX = 10.0f * s, h = 28.0f * s, margin = 6.0f * s;
+    const float w = tw + 2.0f * padX;
+    const float cx = (icon.left + icon.right) * 0.5f;
+    const float left = std::round((std::clamp)(cx - w * 0.5f, margin, (std::max)(margin, (float)m_width - margin - w)));
+    const float top = std::round((std::max)(margin, icon.top - 6.0f * s - h));
+    const D2D1_RECT_F r = D2D1::RectF(left, top, left + w, top + h);
+
+    ComPtr<ID2D1SolidColorBrush> bg, border, text;
+    dc->CreateSolidColorBrush(light ? D2D1::ColorF(1, 1, 1, 0.97f) : D2D1::ColorF(0.16f, 0.16f, 0.18f, 0.97f), &bg);
+    dc->CreateSolidColorBrush(light ? D2D1::ColorF(0, 0, 0, 0.16f) : D2D1::ColorF(1, 1, 1, 0.14f), &border);
+    dc->CreateSolidColorBrush(light ? D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f) : D2D1::ColorF(0.93f, 0.93f, 0.95f, 1.0f), &text);
+    if (!bg || !border || !text) return;
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(r, 6.0f * s, 6.0f * s);
+    dc->FillRoundedRectangle(rr, bg.Get());
+    dc->DrawRoundedRectangle(rr, border.Get(), 1.0f);
+    dc->DrawText(kNote, len, fmt.Get(), D2D1::RectF(r.left + padX, r.top, r.right - padX, r.bottom), text.Get());
 }
 
 std::wstring UIRenderer::FrameCounterText(bool sizeTemplate) const {

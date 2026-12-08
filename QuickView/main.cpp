@@ -82,6 +82,7 @@ void SyncDCompState(HWND hwnd, float winW, float winH, bool animate);
 constexpr UINT WM_DEFERRED_EXPLORER_SYNC = WM_APP + 27;
 constexpr UINT WM_FIT_INFO_BAR = WM_APP + 28; // widen the window so the info bar fits
 constexpr UINT WM_MAX_TO_FULLSCREEN = WM_APP + 29; // MaximizeIsFullscreen: turn a maximize into fullscreen
+constexpr UINT WM_RESTORE_DOCK = WM_APP + 30; // back to the docked (snapped) rect after maximize/fullscreen
 static bool g_windowSizeRestored = false; // started at the saved size (ResizeWindowOnBrowseZoom=0)
 constexpr ULONG_PTR kOpenPathCopyDataId = 0x51564C4F; // WM_COPYDATA: "open this path" (SingleWindow)
 constexpr UINT_PTR TIMER_ID_STARTUP_SHOW = 992;
@@ -4381,7 +4382,7 @@ static void CommitRename(HWND hwnd) {
     pane.view.Reset();
     pane.resource.Reset();
     auto& nav = pane.navigator;
-    nav.Initialize(newPath, hwnd);
+    nav.RenameCurrent(oldPath, newPath); // same spot in the list: no re-sort
     LoadImageAsync(hwnd, nav.GetResolvedPath(newPath).c_str());
     g_osd.Show(hwnd, L"Renamed", false);
     RequestRepaint(PaintLayer::All);
@@ -4796,6 +4797,61 @@ static void BeginWindowDrag(HWND hwnd) {
     if (g_isFullScreen || IsZoomed(hwnd)) return;
     ReleaseCapture();
     SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+}
+
+// Windows keeps the pre-snap size as a docked window's "normal" placement, so leaving
+// maximize or fullscreen would undock it. Remember the docked rect and go back to it.
+struct DockMemory {
+    RECT rect{};          // last plain-window rect (screen coordinates)
+    bool docked = false;  // rect differs from the placement's normal rect: snapped/arranged
+    bool wasBig = false;  // maximized or fullscreen at the last position change
+    bool pending = false; // WM_RESTORE_DOCK posted, not yet handled
+};
+static DockMemory s_dock;
+
+static bool IsWindowArranged(HWND hwnd, const RECT& windowRect) {
+    WINDOWPLACEMENT wp{};
+    wp.length = sizeof(wp);
+    if (!GetWindowPlacement(hwnd, &wp)) return false;
+    RECT normal = wp.rcNormalPosition; // workspace coordinates
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(MonitorFromRect(&normal, MONITOR_DEFAULTTONEAREST), &mi)) {
+        OffsetRect(&normal, mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top);
+    }
+    return !EqualRect(&normal, &windowRect);
+}
+
+static void TrackDockOnPositionChange(HWND hwnd) {
+    if (IsIconic(hwnd) || !IsWindowVisible(hwnd)) return;
+    const bool big = IsZoomed(hwnd) || g_isFullScreen;
+    if (!big && s_dock.wasBig) {
+        // Just left maximize/fullscreen. A drag out of maximize keeps where the user drops it.
+        if (s_dock.docked && !g_isInSizeMove && !s_dock.pending) {
+            s_dock.pending = true;
+            PostMessageW(hwnd, WM_RESTORE_DOCK, 0, 0);
+        }
+    } else if (!big && !s_dock.pending) {
+        RECT rc{};
+        if (GetWindowRect(hwnd, &rc)) {
+            s_dock.rect = rc;
+            s_dock.docked = IsWindowArranged(hwnd, rc);
+        }
+    }
+    s_dock.wasBig = big;
+}
+
+static void RestoreDockedRect(HWND hwnd) {
+    s_dock.pending = false;
+    if (!s_dock.docked || g_isInSizeMove || IsIconic(hwnd) || IsZoomed(hwnd) || g_isFullScreen) return;
+    RECT now{};
+    GetWindowRect(hwnd, &now);
+    // Only on the same monitor: a maximized window moved to another screen restores there.
+    if (MonitorFromRect(&s_dock.rect, MONITOR_DEFAULTTONULL) != MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) return;
+    if (EqualRect(&now, &s_dock.rect)) return;
+    const RECT r = s_dock.rect;
+    SetWindowPos(hwnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 }
 
 static void SaveLastWindowPlacement(HWND hwnd) {
@@ -5401,7 +5457,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         if (g_uiRenderer) {
             g_uiRenderer->UpdateHoverState(pt);
             const auto hit = g_uiRenderer->HitTest((float)pt.x, (float)pt.y);
-            const bool overPlayback = g_uiRenderer->HitTestPlayback((float)pt.x, (float)pt.y) > UIRenderer::PlaybackHit::Bar;
+            const auto playHit = g_uiRenderer->HitTestPlayback((float)pt.x, (float)pt.y);
+            const bool overPlayback = playHit > UIRenderer::PlaybackHit::Bar;
+            if (g_uiRenderer->SetAudioIconHover(playHit == UIRenderer::PlaybackHit::Audio)) RequestRepaint(PaintLayer::Static);
             g_currentCursor = LoadCursor(nullptr, (hit.type != UIHitResult::None || overPlayback) ? IDC_HAND : IDC_ARROW);
         }
         SetCursor(g_currentCursor);
@@ -5415,6 +5473,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             g_uiRenderer->SetWindowControlHover(-1);
             g_uiRenderer->SetControlsVisible(false);
             g_uiRenderer->UpdateHoverState(POINT{ -1, -1 });
+            g_uiRenderer->SetAudioIconHover(false);
         }
         RequestRepaint(PaintLayer::Static);
         return 0;
@@ -5649,6 +5708,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
         break;
+
+    case WM_WINDOWPOSCHANGED:
+        TrackDockOnPositionChange(hwnd);
+        break; // DefWindowProc still sends WM_SIZE / WM_MOVE
+
+    case WM_RESTORE_DOCK:
+        RestoreDockedRect(hwnd);
+        return 0;
 
     case WM_MAX_TO_FULLSCREEN:
         if (g_config.MaximizeIsFullscreen && IsZoomed(hwnd) && !g_isFullScreen) SetFullscreenMode(hwnd, true);
@@ -7060,6 +7127,7 @@ void OnPaint(HWND hwnd) {
             animState.IsAnimated = true;
             animState.IsPlaying = g_animPlaying;
             animState.TotalFrames = primaryRes.animator->GetTotalFrames();
+            animState.HasAudio = primaryRes.animator->HasAudio();
             animState.CurrentFrameIndex = primaryRes.frameMeta.index;
         }
         g_uiRenderer->UpdateAnimationState(animState);

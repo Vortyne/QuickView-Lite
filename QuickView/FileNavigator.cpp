@@ -577,6 +577,27 @@ void FileNavigator::Refresh() {
     }
 }
 
+void FileNavigator::RenameCurrent(const std::wstring& oldPath, const std::wstring& newPath) {
+    {
+        std::lock_guard<std::mutex> lock(m_keepPathMutex);
+        if (PathsEqualCi(m_keepPath, oldPath)) m_keepPath = newPath;
+    }
+    if (UsingExplorerCursor()) {
+        AdoptCurrentFile(newPath);
+        for (auto& [idx, cached] : m_explorerPathCache) {
+            if (PathsEqualCi(cached, oldPath)) cached = newPath;
+        }
+        return;
+    }
+    for (size_t i = 0; i < m_files.size(); ++i) {
+        if (!PathsEqualCi(m_files[i], oldPath)) continue;
+        m_files[i] = newPath;
+        if (i < m_ids.size()) m_ids[i] = ComputePathHash(newPath);
+        m_currentIndex = (int)i;
+        return;
+    }
+}
+
 void FileNavigator::SetIndex(int index) {
     if (UsingExplorerCursor()) {
         if (index < 0 || index >= m_explorerCount) return;
@@ -1094,9 +1115,32 @@ void FileNavigator::ApplyPendingScanResult() {
     // Cache current path BEFORE swap for index reconciliation
     const std::wstring currentPath = CurrentVisiblePath();
 
-    m_files = std::move(result.files);
-    m_sizes = std::move(result.sizes);
-    m_ids = std::move(result.ids);
+    // Same files as the list we already have (a rename, or a change that
+    // added/removed nothing): keep the current order so nothing jumps around.
+    // Only a file appearing or disappearing takes the freshly sorted order.
+    bool keepOrder = false;
+    if (m_playlistReady.load() && !m_files.empty() && result.ids.size() == m_ids.size()) {
+        std::vector<ImageID> a(m_ids), b(result.ids);
+        std::sort(a.begin(), a.end());
+        std::sort(b.begin(), b.end());
+        keepOrder = (a == b);
+    }
+
+    if (keepOrder) {
+        std::unordered_map<ImageID, uintmax_t> sizeById;
+        sizeById.reserve(result.ids.size());
+        for (size_t i = 0; i < result.ids.size() && i < result.sizes.size(); ++i) {
+            sizeById[result.ids[i]] = result.sizes[i];
+        }
+        for (size_t i = 0; i < m_ids.size() && i < m_sizes.size(); ++i) {
+            auto it = sizeById.find(m_ids[i]);
+            if (it != sizeById.end()) m_sizes[i] = it->second;
+        }
+    } else {
+        m_files = std::move(result.files);
+        m_sizes = std::move(result.sizes);
+        m_ids = std::move(result.ids);
+    }
 
     if (!currentPath.empty()) {
         auto it = std::find_if(m_files.begin(), m_files.end(), [&](const std::wstring& f) {

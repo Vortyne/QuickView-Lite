@@ -48,7 +48,7 @@ struct ExtMetaEntry {
 };
 
 // Friendly type names shown in Windows Explorer, in the same order as ALL_ASSOCIABLE_EXTENSIONS.
-constexpr std::array<ExtMetaEntry, 21> kExtMetadataTable = {{
+constexpr std::array<ExtMetaEntry, 22> kExtMetadataTable = {{
     { L".jpg",   L"JPEG Image" },
     { L".jpeg",  L"JPEG Image" },
     { L".jpe",   L"JPEG Image" },
@@ -69,7 +69,8 @@ constexpr std::array<ExtMetaEntry, 21> kExtMetadataTable = {{
     { L".heic",  L"HEIC Image" },
     { L".heif",  L"HEIF Image" },
     { L".hif",   L"HEIF Image" },
-    { L".webm",  L"WebM Video" }
+    { L".webm",  L"WebM Video" },
+    { L".mp4",   L"MP4 Video" }
 }};
 
 consteval bool MetadataTableMatchesExtensions() {
@@ -714,6 +715,14 @@ bool IsFileAssociationSyncNeeded(const FileAssocOptions& opts, std::wstring_view
             if (!RegHasValue(HKEY_CURRENT_USER, kCapabilitiesAssocKey, extStr.c_str())) {
                 return true;
             }
+            if (IsVideoExtension(extStr)) {
+                std::wstring def;
+                if (RegReadStringValue(HKEY_CURRENT_USER, (L"Software\\Classes\\" + extStr).c_str(), nullptr, def) &&
+                    StartsWithIgnoreCase(def, kProgIdPrefix))
+                {
+                    return true; // an older build claimed this video type as its default
+                }
+            }
         } else {
             if (RegKeyExists(HKEY_CURRENT_USER, (L"Software\\Classes\\" + progId).c_str()) ||
                 RegHasValue(HKEY_CURRENT_USER, (L"Software\\Classes\\" + extStr + L"\\OpenWithProgids").c_str(), progId.c_str()))
@@ -777,12 +786,15 @@ bool SyncFileAssociations(const FileAssocOptions& opts, std::wstring_view exePat
             // Add to OpenWithProgids
             SafeRegWriteEmptyString(HKEY_CURRENT_USER, owpKey.c_str(), progId.c_str(), modified);
 
-            // Set HKCU\.ext default only if currently empty or owned by QuickView (safe direct-associate for unclaimed formats)
+            // Set HKCU\.ext default only if currently empty or owned by QuickView (safe direct-associate for unclaimed formats).
+            // Videos are "Open with" only: never take the default, and drop one an older build set.
             std::wstring currentDef;
-            if (!RegReadStringValue(HKEY_CURRENT_USER, extKey.c_str(), nullptr, currentDef) ||
-                currentDef.empty() ||
-                StartsWithIgnoreCase(currentDef, kProgIdPrefix))
-            {
+            const bool haveDef = RegReadStringValue(HKEY_CURRENT_USER, extKey.c_str(), nullptr, currentDef);
+            if (IsVideoExtension(extStr)) {
+                if (haveDef && StartsWithIgnoreCase(currentDef, kProgIdPrefix)) {
+                    SafeRegDeleteValue(HKEY_CURRENT_USER, extKey.c_str(), nullptr, modified);
+                }
+            } else if (!haveDef || currentDef.empty() || StartsWithIgnoreCase(currentDef, kProgIdPrefix)) {
                 SafeRegWriteString(HKEY_CURRENT_USER, extKey.c_str(), nullptr, progId, modified);
             }
 

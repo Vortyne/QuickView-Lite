@@ -328,6 +328,7 @@ struct ViewState {
 struct AnimationPlaybackState {
     bool IsAnimated = false;
     bool IsPlaying = true;
+    bool HasAudio = false;          // video with a sound track (shown, never played)
     bool InspectorMode = false;     // Paused and stepping frame by frame
 
     uint32_t CurrentFrameIndex = 0;

@@ -46,9 +46,10 @@ inline constexpr auto VIDEO_EXTENSIONS = Concat(WEBM_EXTENSIONS, MP4_EXTENSIONS)
 inline constexpr auto SUPPORTED_EXTENSIONS = detail::Concat(
     detail::STANDARD_EXTENSIONS, detail::EXTRA_EXTENSIONS, detail::VIDEO_EXTENSIONS);
 
-// "Set as default viewer" never claims .mp4: most MP4s are real videos with sound.
+// Registered with Windows. Video types (.webm/.mp4) only join the "Open with" list:
+// "Set as default viewer" never makes QuickView Lite their default app.
 inline constexpr auto ALL_ASSOCIABLE_EXTENSIONS = detail::Concat(
-    detail::STANDARD_EXTENSIONS, detail::EXTRA_EXTENSIONS, detail::WEBM_EXTENSIONS);
+    detail::STANDARD_EXTENSIONS, detail::EXTRA_EXTENSIONS, detail::VIDEO_EXTENSIONS);
 
 // Which video types folder lists (navigation) include; set from the settings.
 struct BrowseOptions {
@@ -138,7 +139,7 @@ constexpr AssocExtCategory GetCategoryOfExtension(std::wstring_view ext) {
 
 // Compile-time regression tests (zero runtime cost)
 static_assert(SUPPORTED_EXTENSIONS.size() == 22);
-static_assert(ALL_ASSOCIABLE_EXTENSIONS.size() == 21);
+static_assert(ALL_ASSOCIABLE_EXTENSIONS.size() == 22);
 static_assert(IsVideoPath(L"C:\\clips\\loop.mp4"));
 static_assert(IsPlaylistImageExtension(L".JPG"));
 static_assert(IsPlaylistImageExtension(L".webm"));

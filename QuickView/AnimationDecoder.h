@@ -34,6 +34,9 @@ public:
 
     /// Return true if this decoder holds AI super-resolved frames
     virtual bool IsSrDecoder() const { return false; }
+
+    /// True for a video file that has a sound track (it is never played).
+    virtual bool HasAudio() const { return false; }
 };
 
 // Factory to spawn the appropriate decoder implementation

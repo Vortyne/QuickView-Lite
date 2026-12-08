@@ -67,6 +67,12 @@ public:
         m_reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
         if (FAILED(m_reader->SetStreamSelection(video, TRUE))) return false;
 
+        // A sound track is only reported, never decoded.
+        {
+            ComPtr<IMFMediaType> audio;
+            m_hasAudio = SUCCEEDED(m_reader->GetNativeMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0, &audio));
+        }
+
         // Frame rate from the file's own video type.
         ComPtr<IMFMediaType> native;
         if (SUCCEEDED(m_reader->GetNativeMediaType(video, 0, &native))) {
@@ -116,6 +122,7 @@ public:
 
     // Always played through the animation path, even a one-frame clip.
     bool IsAnimated() const override { return m_reader != nullptr; }
+    bool HasAudio() const override { return m_hasAudio; }
 
 private:
     bool SetOutput(const GUID& subtype) {
@@ -270,6 +277,7 @@ private:
     bool m_haveStart = false;
     LONGLONG m_startHns = 0;
     LONGLONG m_frameHns = kDefaultFrameHns;
+    bool m_hasAudio = false;
     uint32_t m_total = 0;
     uint32_t m_nextIndex = 0;
     int m_codedW = 0, m_codedH = 0, m_visW = 0, m_visH = 0, m_cropX = 0, m_cropY = 0;

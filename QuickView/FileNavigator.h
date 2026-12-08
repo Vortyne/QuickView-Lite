@@ -99,6 +99,8 @@ public:
     std::wstring PeekNext() const;
     std::wstring PeekPrevious() const;
     void Refresh();
+    // The current file was renamed on disk: swap the name in place, keeping its position.
+    void RenameCurrent(const std::wstring& oldPath, const std::wstring& newPath);
     
     // Status info
     size_t Count() const;

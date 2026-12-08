@@ -25,6 +25,8 @@ see [Next to the full QuickView](#next-to-the-full-quickview).
 
 Output is SDR. A .webm or .mp4 file you open directly always plays; whether
 the others in its folder are part of browsing is a setting (off by default).
+Videos play without sound; when a file has a sound track, a speaker icon at the
+end of the playback controls says so (hover it for a note).
 
 ## Using it
 
@@ -102,7 +104,7 @@ right-click menu and on keys 1-4.
 | Browse .webm files / Browse .mp4 files | Include these in the files you step through. |
 | Ask before deleting | Confirm before Delete moves a file to the Recycle Bin. |
 | Mouse wheel zoom step | How far one wheel notch or one zoom key press zooms. |
-| Set as default viewer | Registers QuickView Lite for its image types (never .mp4) and opens Windows' Default apps page. |
+| Set as default viewer | Registers QuickView Lite for its image types and opens Windows' Default apps page. .webm and .mp4 are only added to the "Open with" list, never made default. |
 | Edit settings file | Opens the INI file below in Notepad. |
 
 ![The light theme](docs/screenshots/viewer-light.png)

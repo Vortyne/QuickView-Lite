@@ -124,10 +124,12 @@ public:
     float GetInfoBarRequiredWidth();
 
     // Playback controls for animated images (prev / play-pause / next + seek bar).
-    enum class PlaybackHit { None, Bar, Prev, PlayPause, Next, Track };
+    // Audio (the sound-track icon) is not clickable, so it sorts below Bar.
+    enum class PlaybackHit { None, Audio, Bar, Prev, PlayPause, Next, Track };
     struct PlaybackLayout {
         bool visible = false;
         D2D1_RECT_F bar{}, prev{}, play{}, next{}, track{}, counter{};
+        D2D1_RECT_F audio{}; // sound-track icon (videos with audio only)
     };
     PlaybackLayout GetPlaybackLayout() const;
     // Top edge of whatever sits at the bottom of the window (docked frame,
@@ -136,6 +138,8 @@ public:
     // "12 / 90"; sizeTemplate gives the zero-filled text used to size its slot.
     std::wstring FrameCounterText(bool sizeTemplate) const;
     PlaybackHit HitTestPlayback(float x, float y) const;
+    // Hover over the sound-track icon shows its note. Returns true when it changed.
+    bool SetAudioIconHover(bool hover) { const bool c = hover != m_audioHover; m_audioHover = hover; return c; }
     // 0..1 position along the seek track for client x.
     float PlaybackTrackFraction(float x) const;
 
@@ -150,6 +154,7 @@ private:
 
     void DrawInfoBar(ID2D1DeviceContext* dc);
     void DrawPlaybackBar(ID2D1DeviceContext* dc);
+    void DrawAudioNote(ID2D1DeviceContext* dc, const D2D1_RECT_F& icon);
     void DrawSettingsPanel(ID2D1DeviceContext* dc);
     struct SettingsRowRect {
         SettingId id; bool stepper; const wchar_t* label; bool sub; D2D1_RECT_F row; D2D1_RECT_F left; D2D1_RECT_F right;
@@ -162,6 +167,7 @@ private:
     SettingsGeometry GetSettingsGeometry() const;
     bool m_settingsOpen = false;
     bool m_keyHelpOpen = false;
+    bool m_audioHover = false;
     void DrawKeyboardHelp(ID2D1DeviceContext* dc);
     struct KeyHelpGeometry { float k = 1.0f; D2D1_RECT_F panel{}, close{}; };
     KeyHelpGeometry GetKeyHelpGeometry() const;
