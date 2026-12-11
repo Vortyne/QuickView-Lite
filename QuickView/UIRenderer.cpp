@@ -3,6 +3,7 @@
 #include "AppStrings.h"
 #include <Shlwapi.h>
 #pragma comment(lib, "Shlwapi.lib")
+#pragma comment(lib, "version.lib")
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -863,27 +864,40 @@ std::wstring UIRenderer::FrameCounterText(bool sizeTemplate) const {
 // Settings panel
 // ============================================================================
 namespace {
+enum RowKind : int { KSwitch = 0, KStepper, KTheme, KChoice3 };
 struct SettingRowDef {
     UIRenderer::SettingId id;
     const wchar_t* label;
-    bool stepper;
+    int kind;
+    int tab;          // 0 Visual, 1 Behaviour
     bool sub = false; // belongs to the row above: indented, shown only while that one is on
 };
+using SID = UIRenderer::SettingId;
 constexpr SettingRowDef kSettingRows[] = {
-    { UIRenderer::SettingId::LightTheme,    L"Theme", false },
-    { UIRenderer::SettingId::ShowInfoBar,   L"Show info bar  (I)", false },
-    { UIRenderer::SettingId::DockInfoBar,   L"Info bar below the image", false },
-    { UIRenderer::SettingId::InfoBarFont,   L"Info bar text size", true },
-    { UIRenderer::SettingId::Playback,      L"Playback controls (animations)", false },
-    { UIRenderer::SettingId::ResizeWindow,  L"Resize window on browse / zoom", false },
-    { UIRenderer::SettingId::WindowSize,    L"Max window size", true, true },
-    { UIRenderer::SettingId::MaximizeFullscreen, L"Maximize goes full screen", false },
-    { UIRenderer::SettingId::SingleWindow,  L"Only one window at a time", false },
-    { UIRenderer::SettingId::IncludeWebm,   L"Browse .webm files", false },
-    { UIRenderer::SettingId::IncludeMp4,    L"Browse .mp4 files", false },
-    { UIRenderer::SettingId::ConfirmDelete, L"Ask before deleting", false },
-    { UIRenderer::SettingId::WheelStep,     L"Mouse wheel zoom step", true },
+    // Visual
+    { SID::LightTheme,    L"Theme", KTheme, 0 },
+    { SID::ShowInfoBar,   L"Show info bar  (I)", KSwitch, 0 },
+    { SID::DockInfoBar,   L"Info bar below the image", KSwitch, 0 },
+    { SID::InfoBarFont,   L"Info bar text size", KStepper, 0 },
+    { SID::InfoBarAlign,  L"Info bar position", KChoice3, 0 },
+    { SID::Playback,      L"Playback controls (animations)", KSwitch, 0 },
+    // Behaviour
+    { SID::ResizeWindow,  L"Resize window on browse / zoom", KSwitch, 1 },
+    { SID::WindowSize,    L"Max window size", KStepper, 1, true },
+    { SID::SingleWindow,  L"Only one window at a time", KSwitch, 1 },
+    { SID::IncludeWebm,   L"Browse .webm files", KSwitch, 1 },
+    { SID::IncludeMp4,    L"Browse .mp4 files", KSwitch, 1 },
+    { SID::ConfirmDelete, L"Ask before deleting", KSwitch, 1 },
+    { SID::MaximizeFullscreen, L"Maximize goes full screen", KSwitch, 1 },
+    { SID::WheelStep,     L"Mouse wheel zoom step", KStepper, 1 },
 };
+// Rows on the longer tab: the panel keeps one height whichever tab is shown.
+constexpr size_t RowsOnTab(int tab) {
+    size_t n = 0;
+    for (const auto& d : kSettingRows) if (d.tab == tab) ++n;
+    return n;
+}
+constexpr size_t kRowsPerTab = (RowsOnTab(0) > RowsOnTab(1)) ? RowsOnTab(0) : RowsOnTab(1);
 
 bool SettingIsOn(UIRenderer::SettingId id) {
     using S = UIRenderer::SettingId;
@@ -909,6 +923,7 @@ std::wstring SettingValueText(UIRenderer::SettingId id) {
         case S::InfoBarFont: swprintf_s(buf, L"%g pt", g_config.InfoBarFontSize); return buf;
         case S::WindowSize:  swprintf_s(buf, L"%g%% of screen", g_config.WindowMaxSizePercent); return buf;
         case S::WheelStep:   swprintf_s(buf, L"%g%%", g_config.WheelZoomSpeed); return buf;
+        case S::InfoBarAlign: return g_config.InfoBarAlign == 0 ? L"Left" : g_config.InfoBarAlign == 2 ? L"Right" : L"Center";
         default:             return L"";
     }
 }
@@ -916,20 +931,54 @@ std::wstring SettingValueText(UIRenderer::SettingId id) {
 bool InRect(const D2D1_RECT_F& r, float x, float y) {
     return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
 }
+
+// "1.0" from the exe's version resource.
+const std::wstring& AppVersionText() {
+    static std::wstring s_version = [] {
+        wchar_t exe[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        DWORD handle = 0;
+        const DWORD size = GetFileVersionInfoSizeW(exe, &handle);
+        if (size == 0) return std::wstring();
+        std::vector<BYTE> data(size);
+        if (!GetFileVersionInfoW(exe, 0, size, data.data())) return std::wstring();
+        VS_FIXEDFILEINFO* info = nullptr;
+        UINT len = 0;
+        if (!VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&info), &len) || !info) return std::wstring();
+        // Major.minor always; the last two parts only when set ("1.0", "1.2.3").
+        const unsigned parts[4] = { HIWORD(info->dwProductVersionMS), LOWORD(info->dwProductVersionMS),
+                                    HIWORD(info->dwProductVersionLS), LOWORD(info->dwProductVersionLS) };
+        int shown = 4;
+        while (shown > 2 && parts[shown - 1] == 0) --shown;
+        std::wstring v;
+        for (int i = 0; i < shown; ++i) {
+            if (i) v += L'.';
+            v += std::to_wstring(parts[i]);
+        }
+        return v;
+    }();
+    return s_version;
+}
 } // namespace
 
-// Sub-options are dimmed and inert while their parent switch is off.
+const wchar_t* UIRenderer::AboutLinkUrl(SettingId id) {
+    if (id == SettingId::LinkProject) return L"https://github.com/Vortyne/QuickView-Lite";
+    if (id == SettingId::LinkUpstream) return L"https://github.com/justnullname/QuickView";
+    return nullptr;
+}
+
+// Sub-options are dimmed and inert while they do not apply.
 static bool SettingRowEnabled(UIRenderer::SettingId id) {
     if (id == UIRenderer::SettingId::WindowSize) return g_config.ResizeWindowOnBrowseZoom;
+    if (id == UIRenderer::SettingId::InfoBarAlign) return g_config.ShowInfoBar && !g_config.InfoBarDocked; // floating bar only
     return true;
 }
 
 UIRenderer::SettingsGeometry UIRenderer::GetSettingsGeometry() const {
     SettingsGeometry g;
     const float s = m_uiScale;
-    const size_t n = std::size(kSettingRows);
-    const float headerH = 48.0f, rowH = 34.0f, footerH = 60.0f, pad = 20.0f;
-    const float fullH = (headerH + rowH * n + footerH + 8.0f) * s;
+    const float headerH = 48.0f, tabH = 44.0f, rowH = 34.0f, footerH = 60.0f, pad = 20.0f;
+    const float fullH = (headerH + tabH + rowH * kRowsPerTab + footerH + 8.0f) * s;
     const float fullW = 440.0f * s;
     g.k = (std::min)(1.0f, (std::min)(((float)m_height - 16.0f) / fullH, ((float)m_width - 16.0f) / fullW));
     g.k = (std::max)(g.k, 0.45f);
@@ -942,31 +991,49 @@ UIRenderer::SettingsGeometry UIRenderer::GetSettingsGeometry() const {
     g.close = D2D1::RectF(g.panel.right - 44.0f * u, top + 8.0f * u, g.panel.right - 12.0f * u, top + 40.0f * u);
     g.help = D2D1::RectF(g.close.left - 36.0f * u, g.close.top, g.close.left - 4.0f * u, g.close.bottom);
 
-    float y = top + headerH * u;
+    // Tab strip under the title.
+    const float tabTop = top + headerH * u;
+    g.tabVisual = D2D1::RectF(left + pad * u, tabTop, left + pad * u + 100.0f * u, tabTop + 34.0f * u);
+    g.tabBehaviour = D2D1::RectF(g.tabVisual.right + 4.0f * u, tabTop, g.tabVisual.right + 4.0f * u + 110.0f * u, tabTop + 34.0f * u);
+    g.tabLine = tabTop + 34.0f * u;
+
+    float y = top + (headerH + tabH) * u;
     for (const auto& def : kSettingRows) {
+        if (def.tab != m_settingsTab) continue;
         SettingsRowRect r{};
         r.id = def.id;
-        r.stepper = def.stepper;
+        r.kind = def.kind;
         r.label = def.label;
         r.sub = def.sub;
         r.row = D2D1::RectF(left + 8.0f * u, y, g.panel.right - 8.0f * u, y + rowH * u);
         const float cy = y + rowH * u * 0.5f;
-        if (def.stepper) {
-            const float right = g.panel.right - pad * u;
+        const float right = g.panel.right - pad * u;
+        if (def.kind == KStepper) {
             const float sw = 150.0f * u;
             r.left = D2D1::RectF(right - sw, cy - 13.0f * u, right - sw + 26.0f * u, cy + 13.0f * u);
             r.right = D2D1::RectF(right - 26.0f * u, cy - 13.0f * u, right, cy + 13.0f * u);
+        } else if (def.kind == KChoice3) {
+            // Three-stop slider, its value written to the left of it.
+            r.right = D2D1::RectF(right - 96.0f * u, cy - 12.0f * u, right, cy + 12.0f * u);
+            r.left = D2D1::RectF(r.right.left - 70.0f * u, y, r.right.left - 10.0f * u, y + rowH * u);
         } else {
-            const float right = g.panel.right - pad * u;
             r.right = D2D1::RectF(right - 40.0f * u, cy - 11.0f * u, right, cy + 11.0f * u); // switch
         }
         g.rows.push_back(r);
         y += rowH * u;
     }
-    const float by = y + 16.0f * u;
-    g.btnDefault = D2D1::RectF(left + pad * u, by, left + pad * u + 180.0f * u, by + 32.0f * u);
-    g.btnIni = D2D1::RectF(g.btnDefault.right + 10.0f * u, by, g.btnDefault.right + 10.0f * u + 150.0f * u, by + 32.0f * u);
+    const float by = top + (headerH + tabH + rowH * kRowsPerTab) * u + 16.0f * u;
+    const float bx = left + pad * u, bh = 32.0f * u, gap = 10.0f * u;
+    g.btnDefault = D2D1::RectF(bx, by, bx + 166.0f * u, by + bh);
+    g.btnIni = D2D1::RectF(g.btnDefault.right + gap, by, g.btnDefault.right + gap + 118.0f * u, by + bh);
+    g.btnAbout = D2D1::RectF(g.btnIni.right + gap, by, g.panel.right - pad * u, by + bh);
     return g;
+}
+
+// x position (0..2) of a three-stop slider's stops.
+static float Choice3StopX(const D2D1_RECT_F& track, int stop, float u) {
+    const float x0 = track.left + 10.0f * u, x1 = track.right - 10.0f * u;
+    return x0 + (x1 - x0) * 0.5f * (float)stop;
 }
 
 // Theme row: "Dark" [switch] "Light", right-aligned in the row.
@@ -981,6 +1048,24 @@ static ThemeSwitchParts GetThemeSwitchParts(const D2D1_RECT_F& row, const D2D1_R
     return p;
 }
 
+UIRenderer::AboutGeometry UIRenderer::GetAboutGeometry() const {
+    AboutGeometry g;
+    const float s = m_uiScale;
+    const float fullW = 440.0f * s, fullH = 318.0f * s;
+    g.k = (std::min)(1.0f, (std::min)(((float)m_height - 16.0f) / fullH, ((float)m_width - 16.0f) / fullW));
+    g.k = (std::max)(g.k, 0.45f);
+    const float u = s * g.k;
+    const float w = 440.0f * u, h = 318.0f * u;
+    const float left = std::round(((float)m_width - w) * 0.5f);
+    const float top = std::round(((float)m_height - h) * 0.5f);
+    g.panel = D2D1::RectF(left, top, left + w, top + h);
+    g.close = D2D1::RectF(g.panel.right - 44.0f * u, top + 8.0f * u, g.panel.right - 12.0f * u, top + 40.0f * u);
+    const float valueX = left + 134.0f * u;
+    g.linkUpstream = D2D1::RectF(valueX - 4.0f * u, top + 168.0f * u, g.panel.right - 20.0f * u, top + 192.0f * u);
+    g.linkProject = D2D1::RectF(valueX - 4.0f * u, top + 194.0f * u, g.panel.right - 20.0f * u, top + 218.0f * u);
+    return g;
+}
+
 UIRenderer::SettingsHit UIRenderer::HitTestSettings(float x, float y) const {
     SettingsHit hit;
     if (!m_settingsOpen) return hit;
@@ -990,24 +1075,46 @@ UIRenderer::SettingsHit UIRenderer::HitTestSettings(float x, float y) const {
         hit.id = InRect(kg.close, x, y) ? SettingId::Close : SettingId::Panel;
         return hit;
     }
+    if (m_aboutOpen) {
+        const AboutGeometry ag = GetAboutGeometry();
+        if (!InRect(ag.panel, x, y)) return hit;
+        hit.id = InRect(ag.close, x, y) ? SettingId::Close
+               : InRect(ag.linkUpstream, x, y) ? SettingId::LinkUpstream
+               : InRect(ag.linkProject, x, y) ? SettingId::LinkProject
+               : SettingId::Panel;
+        return hit;
+    }
     const SettingsGeometry g = GetSettingsGeometry();
     if (!InRect(g.panel, x, y)) return hit; // outside: None
     hit.id = SettingId::Panel;
     if (InRect(g.close, x, y)) { hit.id = SettingId::Close; return hit; }
     if (InRect(g.help, x, y)) { hit.id = SettingId::Help; return hit; }
+    if (InRect(g.tabVisual, x, y)) { hit.id = SettingId::TabVisual; return hit; }
+    if (InRect(g.tabBehaviour, x, y)) { hit.id = SettingId::TabBehaviour; return hit; }
     if (InRect(g.btnDefault, x, y)) { hit.id = SettingId::DefaultViewer; return hit; }
     if (InRect(g.btnIni, x, y)) { hit.id = SettingId::EditIni; return hit; }
+    if (InRect(g.btnAbout, x, y)) { hit.id = SettingId::About; return hit; }
+    const float u = m_uiScale * g.k;
     for (const auto& r : g.rows) {
         if (!InRect(r.row, x, y)) continue;
         if (!SettingRowEnabled(r.id)) return hit; // dimmed: a click does nothing
         hit.id = r.id;
-        if (r.id == SettingId::LightTheme) {
+        if (r.kind == KTheme) {
             // "Dark" picks dark, "Light" picks light, anywhere else toggles.
-            const ThemeSwitchParts p = GetThemeSwitchParts(r.row, r.right, m_uiScale * g.k);
+            const ThemeSwitchParts p = GetThemeSwitchParts(r.row, r.right, u);
             hit.dir = InRect(p.dark, x, y) ? -1 : InRect(p.light, x, y) ? +1 : 0;
-            return hit;
-        }
-        if (r.stepper) {
+        } else if (r.kind == KChoice3) {
+            // On the slider: the nearest stop (dir 1..3). Elsewhere on the row: next stop (dir 0).
+            if (InRect(r.right, x, y)) {
+                int best = 0;
+                float bestD = 1e9f;
+                for (int stop = 0; stop < 3; ++stop) {
+                    const float d = fabsf(x - Choice3StopX(r.right, stop, u));
+                    if (d < bestD) { bestD = d; best = stop; }
+                }
+                hit.dir = best + 1;
+            }
+        } else if (r.kind == KStepper) {
             // Left arrow steps back; anywhere else on the row steps forward.
             hit.dir = InRect(r.left, x, y) ? -1 : +1;
         }
@@ -1019,6 +1126,7 @@ UIRenderer::SettingsHit UIRenderer::HitTestSettings(float x, float y) const {
 void UIRenderer::DrawSettingsPanel(ID2D1DeviceContext* dc) {
     if (!m_settingsOpen || !m_dwriteFactory) return;
     if (m_keyHelpOpen) { DrawKeyboardHelp(dc); return; }
+    if (m_aboutOpen) { DrawAboutPage(dc); return; }
     const SettingsGeometry g = GetSettingsGeometry();
     const float u = m_uiScale * g.k;
     const bool light = QuickView::UI::Theme::ResolveEffectiveLightTheme();
@@ -1037,19 +1145,22 @@ void UIRenderer::DrawSettingsPanel(ID2D1DeviceContext* dc) {
     dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &knob);
     if (!dim || !panelBg || !border || !text || !sub || !hover || !accentB || !offTrack || !knob) return;
 
-    ComPtr<IDWriteTextFormat> titleFmt, rowFmt, smallFmt;
+    ComPtr<IDWriteTextFormat> titleFmt, rowFmt, smallFmt, tabFmt;
     m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
                                       DWRITE_FONT_STRETCH_NORMAL, 17.0f * u, L"", &titleFmt);
     m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
                                       DWRITE_FONT_STRETCH_NORMAL, 13.5f * u, L"", &rowFmt);
     m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
                                       DWRITE_FONT_STRETCH_NORMAL, 13.0f * u, L"", &smallFmt);
-    if (!titleFmt || !rowFmt || !smallFmt) return;
-    for (IDWriteTextFormat* f : { titleFmt.Get(), rowFmt.Get(), smallFmt.Get() }) {
+    m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+                                      DWRITE_FONT_STRETCH_NORMAL, 13.5f * u, L"", &tabFmt);
+    if (!titleFmt || !rowFmt || !smallFmt || !tabFmt) return;
+    for (IDWriteTextFormat* f : { titleFmt.Get(), rowFmt.Get(), smallFmt.Get(), tabFmt.Get() }) {
         f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
     smallFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    tabFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
 
     // Dim the viewer, then the panel.
     dc->FillRectangle(D2D1::RectF(0, 0, (float)m_width, (float)m_height), dim.Get());
@@ -1083,18 +1194,36 @@ void UIRenderer::DrawSettingsPanel(ID2D1DeviceContext* dc) {
         }
     }
 
+    // Tabs: Visual | Behaviour, the current one underlined in the accent colour.
+    dc->FillRectangle(D2D1::RectF(g.panel.left + pad, g.tabLine - 1.0f, g.panel.right - pad, g.tabLine), border.Get());
+    auto tab = [&](const D2D1_RECT_F& t, const wchar_t* label, SettingId id, int index) {
+        const bool active = m_settingsTab == index;
+        if (!active && m_settingsHover.id == id)
+            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(t.left, t.top, t.right, t.bottom - 4.0f * u), 6.0f * u, 6.0f * u), hover.Get());
+        dc->DrawText(label, (UINT32)wcslen(label), tabFmt.Get(), D2D1::RectF(t.left, t.top, t.right, t.bottom - 3.0f * u),
+                     active ? text.Get() : sub.Get());
+        if (active) {
+            const float lw = 2.5f * u;
+            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(t.left + 10.0f * u, g.tabLine - lw, t.right - 10.0f * u, g.tabLine),
+                                                       lw * 0.5f, lw * 0.5f), accentB.Get());
+        }
+    };
+    tab(g.tabVisual, L"Visual", SettingId::TabVisual, 0);
+    tab(g.tabBehaviour, L"Behaviour", SettingId::TabBehaviour, 1);
+
     for (size_t i = 0; i < g.rows.size(); ++i) {
         const auto& r = g.rows[i];
         const float rowOpacity = SettingRowEnabled(r.id) ? 1.0f : 0.38f; // dimmed sub-option
         text->SetOpacity(rowOpacity);
         sub->SetOpacity(rowOpacity);
+        accentB->SetOpacity(rowOpacity);
         if (m_settingsHover.id == r.id) dc->FillRoundedRectangle(D2D1::RoundedRect(r.row, 6.0f * u, 6.0f * u), hover.Get());
         const wchar_t* label = r.label;
         const float indent = r.sub ? 20.0f * u : 0.0f; // sub-option of the row above
         dc->DrawText(label, (UINT32)wcslen(label), rowFmt.Get(),
                      D2D1::RectF(r.row.left + 12.0f * u + indent, r.row.top, r.row.right - 160.0f * u, r.row.bottom), text.Get());
-        if (r.stepper) {
-            // ‹ value ›
+        if (r.kind == KStepper) {
+            // < value >
             const std::wstring v = SettingValueText(r.id);
             dc->DrawText(v.c_str(), (UINT32)v.size(), smallFmt.Get(),
                          D2D1::RectF(r.left.right, r.row.top, r.right.left, r.row.bottom), text.Get());
@@ -1107,7 +1236,33 @@ void UIRenderer::DrawSettingsPanel(ID2D1DeviceContext* dc) {
                 dc->DrawLine(D2D1::Point2F(cx + dx, cy - k), D2D1::Point2F(cx - dx, cy), hot ? accentB.Get() : sub.Get(), 1.8f * u);
                 dc->DrawLine(D2D1::Point2F(cx - dx, cy), D2D1::Point2F(cx + dx, cy + k), hot ? accentB.Get() : sub.Get(), 1.8f * u);
             }
-        } else if (r.id == SettingId::LightTheme) {
+        } else if (r.kind == KChoice3) {
+            // Value, then a slider with three stops: Left, Center, Right.
+            const std::wstring v = SettingValueText(r.id);
+            ComPtr<IDWriteTextFormat> valFmt;
+            m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                                              DWRITE_FONT_STRETCH_NORMAL, 13.0f * u, L"", &valFmt);
+            if (valFmt) {
+                valFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                valFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                valFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                dc->DrawText(v.c_str(), (UINT32)v.size(), valFmt.Get(), r.left, text.Get());
+            }
+            const float cy = (r.right.top + r.right.bottom) * 0.5f;
+            const float x0 = Choice3StopX(r.right, 0, u), x2 = Choice3StopX(r.right, 2, u);
+            const float th = 2.0f * u;
+            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0, cy - th, x2, cy + th), th, th), offTrack.Get());
+            const int cur = (std::clamp)(g_config.InfoBarAlign, 0, 2);
+            for (int stop = 0; stop < 3; ++stop) {
+                const float sx = Choice3StopX(r.right, stop, u);
+                const bool hot = m_settingsHover.id == r.id && m_settingsHover.dir == stop + 1 && stop != cur;
+                if (hot) dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sx, cy), 10.0f * u, 10.0f * u), hover.Get());
+                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sx, cy), 4.0f * u, 4.0f * u), hot ? accentB.Get() : offTrack.Get());
+            }
+            const float kx = Choice3StopX(r.right, cur, u);
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), 8.0f * u, 8.0f * u), accentB.Get());
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), 3.0f * u, 3.0f * u), knob.Get());
+        } else if (r.kind == KTheme) {
             // Dark [switch] Light: the knob sits on the side of the current theme.
             const bool isLight = SettingIsOn(r.id);
             const ThemeSwitchParts p = GetThemeSwitchParts(r.row, r.right, u);
@@ -1140,6 +1295,7 @@ void UIRenderer::DrawSettingsPanel(ID2D1DeviceContext* dc) {
 
     text->SetOpacity(1.0f);
     sub->SetOpacity(1.0f);
+    accentB->SetOpacity(1.0f);
 
     // Footer buttons
     auto button = [&](const D2D1_RECT_F& b, const wchar_t* label, SettingId id) {
@@ -1149,7 +1305,90 @@ void UIRenderer::DrawSettingsPanel(ID2D1DeviceContext* dc) {
         dc->DrawText(label, (UINT32)wcslen(label), smallFmt.Get(), b, text.Get());
     };
     button(g.btnDefault, L"Set as default viewer", SettingId::DefaultViewer);
-    button(g.btnIni, L"Edit settings file", SettingId::EditIni);
+    button(g.btnIni, L"Settings file", SettingId::EditIni);
+    button(g.btnAbout, L"About", SettingId::About);
+}
+
+// ============================================================================
+// About page ("About" in the settings panel)
+// ============================================================================
+void UIRenderer::DrawAboutPage(ID2D1DeviceContext* dc) {
+    const AboutGeometry g = GetAboutGeometry();
+    const float u = m_uiScale * g.k;
+    const bool light = QuickView::UI::Theme::ResolveEffectiveLightTheme();
+    const auto& tp = QuickView::UI::Theme::GetThemePalette();
+    D2D1_COLOR_F accent = tp.accentText; accent.a = 1.0f;
+
+    ComPtr<ID2D1SolidColorBrush> dim, panelBg, border, text, sub, hover, accentB;
+    dc->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, light ? 0.30f : 0.45f), &dim);
+    dc->CreateSolidColorBrush(light ? D2D1::ColorF(0.975f, 0.975f, 0.98f, 1.0f) : D2D1::ColorF(0.13f, 0.13f, 0.145f, 1.0f), &panelBg);
+    dc->CreateSolidColorBrush(light ? D2D1::ColorF(0, 0, 0, 0.14f) : D2D1::ColorF(1, 1, 1, 0.12f), &border);
+    dc->CreateSolidColorBrush(light ? D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f) : D2D1::ColorF(0.93f, 0.93f, 0.95f, 1.0f), &text);
+    dc->CreateSolidColorBrush(light ? D2D1::ColorF(0.35f, 0.35f, 0.40f, 1.0f) : D2D1::ColorF(0.70f, 0.70f, 0.74f, 1.0f), &sub);
+    dc->CreateSolidColorBrush(light ? D2D1::ColorF(0, 0, 0, 0.06f) : D2D1::ColorF(1, 1, 1, 0.07f), &hover);
+    dc->CreateSolidColorBrush(accent, &accentB);
+    if (!dim || !panelBg || !border || !text || !sub || !hover || !accentB) return;
+
+    auto makeFmt = [&](float size, DWRITE_FONT_WEIGHT weight, bool wrap) {
+        ComPtr<IDWriteTextFormat> f;
+        m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+                                          DWRITE_FONT_STRETCH_NORMAL, size * u, L"", &f);
+        if (f) {
+            f->SetParagraphAlignment(wrap ? DWRITE_PARAGRAPH_ALIGNMENT_NEAR : DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            f->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+        return f;
+    };
+    ComPtr<IDWriteTextFormat> titleFmt = makeFmt(22.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, false);
+    ComPtr<IDWriteTextFormat> bodyFmt = makeFmt(13.5f, DWRITE_FONT_WEIGHT_NORMAL, false);
+    ComPtr<IDWriteTextFormat> wrapFmt = makeFmt(12.5f, DWRITE_FONT_WEIGHT_NORMAL, true);
+    if (!titleFmt || !bodyFmt || !wrapFmt) return;
+
+    dc->FillRectangle(D2D1::RectF(0, 0, (float)m_width, (float)m_height), dim.Get());
+    const D2D1_ROUNDED_RECT pr = D2D1::RoundedRect(g.panel, 10.0f * u, 10.0f * u);
+    dc->FillRoundedRectangle(pr, panelBg.Get());
+    dc->DrawRoundedRectangle(pr, border.Get(), 1.0f);
+
+    if (m_settingsHover.id == SettingId::Close) dc->FillRoundedRectangle(D2D1::RoundedRect(g.close, 6.0f * u, 6.0f * u), hover.Get());
+    {
+        const float cx = (g.close.left + g.close.right) * 0.5f, cy = (g.close.top + g.close.bottom) * 0.5f, r = 5.5f * u;
+        dc->DrawLine(D2D1::Point2F(cx - r, cy - r), D2D1::Point2F(cx + r, cy + r), text.Get(), 1.5f * u);
+        dc->DrawLine(D2D1::Point2F(cx - r, cy + r), D2D1::Point2F(cx + r, cy - r), text.Get(), 1.5f * u);
+    }
+
+    const float left = g.panel.left + 24.0f * u, right = g.panel.right - 24.0f * u, top = g.panel.top;
+    auto line = [&](const wchar_t* s, IDWriteTextFormat* f, ID2D1Brush* b, float x, float y0, float y1) {
+        dc->DrawText(s, (UINT32)wcslen(s), f, D2D1::RectF(x, top + y0 * u, right, top + y1 * u), b);
+    };
+    line(L"QuickView Lite", titleFmt.Get(), text.Get(), left, 20.0f, 56.0f);
+    const std::wstring version = AppVersionText().empty() ? std::wstring() : L"Version " + AppVersionText();
+    if (!version.empty()) line(version.c_str(), bodyFmt.Get(), sub.Get(), left, 54.0f, 76.0f);
+    line(L"A fast, basic image viewer for Windows 10 and 11.", bodyFmt.Get(), text.Get(), left, 96.0f, 118.0f);
+    line(L"Made for plain viewing with keyboard and mouse.", bodyFmt.Get(), text.Get(), left, 118.0f, 140.0f);
+
+    // Label / value rows; the two links open in the browser.
+    const float valueX = g.panel.left + 134.0f * u;
+    line(L"Based on", bodyFmt.Get(), sub.Get(), left, 168.0f, 192.0f);
+    line(L"Project page", bodyFmt.Get(), sub.Get(), left, 194.0f, 218.0f);
+    line(L"License", bodyFmt.Get(), sub.Get(), left, 220.0f, 244.0f);
+    auto link = [&](const D2D1_RECT_F& r, const wchar_t* label, SettingId id) {
+        const bool hot = m_settingsHover.id == id;
+        if (hot) dc->FillRoundedRectangle(D2D1::RoundedRect(r, 5.0f * u, 5.0f * u), hover.Get());
+        dc->DrawText(label, (UINT32)wcslen(label), bodyFmt.Get(), D2D1::RectF(valueX, r.top, r.right, r.bottom), accentB.Get());
+        if (hot) {
+            const float w = MeasureTextWidth(label, bodyFmt.Get());
+            const float uy = (r.top + r.bottom) * 0.5f + 8.0f * u;
+            dc->FillRectangle(D2D1::RectF(valueX, uy, valueX + w, uy + 1.0f * u), accentB.Get());
+        }
+    };
+    link(g.linkUpstream, L"QuickView by justnullname", SettingId::LinkUpstream);
+    link(g.linkProject, L"github.com/Vortyne/QuickView-Lite", SettingId::LinkProject);
+    line(L"GNU GPL v3", bodyFmt.Get(), text.Get(), valueX, 220.0f, 244.0f);
+
+    dc->FillRectangle(D2D1::RectF(left, top + 258.0f * u, right, top + 258.0f * u + 1.0f), border.Get());
+    const wchar_t* libs = L"Decoding by libjpeg-turbo, Wuffs, libwebp, libavif, dav1d, libjxl, libvpx and the Windows Imaging Component.";
+    dc->DrawText(libs, (UINT32)wcslen(libs), wrapFmt.Get(),
+                 D2D1::RectF(left, top + 268.0f * u, right, g.panel.bottom - 10.0f * u), sub.Get());
 }
 
 // ============================================================================
@@ -1597,6 +1836,7 @@ void UIRenderer::DrawInfoBar(ID2D1DeviceContext* dc) {
     if (!textBrush || !subBrush) return;
 
     float top = 0.0f;
+    float barLeft = 0.0f; // floating pill's left edge
     if (g_config.InfoBarDocked) {
         // Solid bottom frame: the image viewport ends above it (see GetDockedInfoBarHeight).
         top = (float)m_height - rowH;
@@ -1611,7 +1851,9 @@ void UIRenderer::DrawInfoBar(ID2D1DeviceContext* dc) {
     } else {
         top = (float)m_height - rowH - margin;
         const float barW = contentW + 2.0f * padX;
-        const float left = std::round(((float)m_width - barW) * 0.5f);
+        const float left = barLeft = (g_config.InfoBarAlign == 0) ? margin
+            : (g_config.InfoBarAlign == 2) ? std::round((float)m_width - margin - barW)
+            : std::round(((float)m_width - barW) * 0.5f);
         ComPtr<ID2D1SolidColorBrush> bgBrush;
         dc->CreateSolidColorBrush(light ? D2D1::ColorF(0.97f, 0.97f, 0.98f, 0.82f)
                                         : D2D1::ColorF(0.08f, 0.08f, 0.10f, 0.72f), &bgBrush);
@@ -1622,16 +1864,25 @@ void UIRenderer::DrawInfoBar(ID2D1DeviceContext* dc) {
     const float line1Top = top + 2.0f * fs * s;
     const float line2Top = line1Top + lineH;
 
-    // Line 1: file name, centred.
+    // Floating bar on the left/right: both lines hug that side of the pill.
+    // Otherwise (centred, or docked) they are centred in the window.
+    const int align = g_config.InfoBarDocked ? 1 : g_config.InfoBarAlign;
+    auto lineX = [&](float w) {
+        if (align == 0) return std::round(barLeft + padX);
+        if (align == 2) return std::round(barLeft + padX + contentW - w);
+        return std::round(((float)m_width - w) * 0.5f);
+    };
+
+    // Line 1: file name.
     {
-        const float x = std::round(((float)m_width - nameW) * 0.5f);
+        const float x = lineX(nameW);
         dc->DrawText(name.c_str(), (UINT32)name.size(), m_panelFormat.Get(),
                      D2D1::RectF(x, line1Top, x + nameW + 1.0f, line1Top + lineH), textBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 
     // Line 2: properties, each centred in its fixed slot.
     const float sepW = MeasureTextWidth(kInfoSep, m_panelFormat.Get());
-    float x = std::round(((float)m_width - propsW) * 0.5f);
+    float x = lineX((std::min)(propsW, contentW));
     for (size_t i = 0; i < props.size(); ++i) {
         if (i > 0) {
             dc->DrawText(kInfoSep, (UINT32)wcslen(kInfoSep), m_panelFormat.Get(),

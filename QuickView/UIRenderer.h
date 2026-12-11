@@ -81,13 +81,21 @@ public:
     void ResetTextFormats(); // re-create fonts (e.g. after the info bar size changes)
 
     // In-app settings panel (floating, centred, modal over the viewer).
-    enum class SettingId { None, Panel, Close, LightTheme, ShowInfoBar, DockInfoBar, InfoBarFont,
-                           Playback, ResizeWindow, MaximizeFullscreen, SingleWindow, IncludeWebm, IncludeMp4, ConfirmDelete, WindowSize, WheelStep, DefaultViewer, EditIni, Help };
+    enum class SettingId { None, Panel, Close, LightTheme, ShowInfoBar, DockInfoBar, InfoBarFont, InfoBarAlign,
+                           Playback, ResizeWindow, MaximizeFullscreen, SingleWindow, IncludeWebm, IncludeMp4, ConfirmDelete, WindowSize, WheelStep,
+                           DefaultViewer, EditIni, About, Help, TabVisual, TabBehaviour, LinkProject, LinkUpstream };
     struct SettingsHit { SettingId id = SettingId::None; int dir = 0; }; // dir: -1 / +1 on stepper arrows
-    void SetSettingsOpen(bool open) { m_settingsOpen = open; m_keyHelpOpen = false; m_settingsHover = {}; }
+    void SetSettingsOpen(bool open) { m_settingsOpen = open; m_keyHelpOpen = false; m_aboutOpen = false; m_settingsHover = {}; }
     // Keyboard shortcuts page, opened from the settings panel's "?" button.
-    void SetKeyHelpOpen(bool open) { m_keyHelpOpen = open && m_settingsOpen; m_settingsHover = {}; }
+    void SetKeyHelpOpen(bool open) { m_keyHelpOpen = open && m_settingsOpen; m_aboutOpen = false; m_settingsHover = {}; }
     bool IsKeyHelpOpen() const { return m_keyHelpOpen; }
+    // About page, opened from the settings panel's "About" button.
+    void SetAboutOpen(bool open) { m_aboutOpen = open && m_settingsOpen; m_keyHelpOpen = false; m_settingsHover = {}; }
+    bool IsSettingsSubPageOpen() const { return m_keyHelpOpen || m_aboutOpen; }
+    void CloseSettingsSubPage() { m_keyHelpOpen = false; m_aboutOpen = false; m_settingsHover = {}; }
+    // Settings tabs: 0 Visual, 1 Behaviour (kept while the app runs).
+    void SetSettingsTab(int tab) { m_settingsTab = tab; m_settingsHover = {}; }
+    static const wchar_t* AboutLinkUrl(SettingId id); // the About page's links
     bool IsSettingsOpen() const { return m_settingsOpen; }
     // Returns true when the hover target changed (caller repaints).
     bool SetSettingsHover(SettingsHit h) {
@@ -157,16 +165,22 @@ private:
     void DrawAudioNote(ID2D1DeviceContext* dc, const D2D1_RECT_F& icon);
     void DrawSettingsPanel(ID2D1DeviceContext* dc);
     struct SettingsRowRect {
-        SettingId id; bool stepper; const wchar_t* label; bool sub; D2D1_RECT_F row; D2D1_RECT_F left; D2D1_RECT_F right;
+        SettingId id; int kind; const wchar_t* label; bool sub; D2D1_RECT_F row; D2D1_RECT_F left; D2D1_RECT_F right;
     };
     struct SettingsGeometry {
         float k = 1.0f; // shrink factor when the window is small
-        D2D1_RECT_F panel{}, close{}, help{}, btnDefault{}, btnIni{};
+        D2D1_RECT_F panel{}, close{}, help{}, tabVisual{}, tabBehaviour{}, btnDefault{}, btnIni{}, btnAbout{};
+        float tabLine = 0.0f; // bottom edge of the tab strip
         std::vector<SettingsRowRect> rows;
     };
     SettingsGeometry GetSettingsGeometry() const;
     bool m_settingsOpen = false;
     bool m_keyHelpOpen = false;
+    bool m_aboutOpen = false;
+    int m_settingsTab = 0;
+    void DrawAboutPage(ID2D1DeviceContext* dc);
+    struct AboutGeometry { float k = 1.0f; D2D1_RECT_F panel{}, close{}, linkProject{}, linkUpstream{}; };
+    AboutGeometry GetAboutGeometry() const;
     bool m_audioHover = false;
     void DrawKeyboardHelp(ID2D1DeviceContext* dc);
     struct KeyHelpGeometry { float k = 1.0f; D2D1_RECT_F panel{}, close{}; };

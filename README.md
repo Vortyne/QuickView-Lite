@@ -81,9 +81,10 @@ Properties, Rename, Delete, the scaling method, Fullscreen, Settings and Exit.
 ## Settings
 
 Settings in the right-click menu opens a panel in the middle of the viewer.
-Changes apply and save at once; Esc, the × or a click outside closes it. The
-**?** next to the × opens the keyboard shortcuts page; Esc, its × or a click
-outside goes back to Settings.
+It has two tabs, Visual and Behaviour. Changes apply and save at once; Esc,
+the × or a click outside closes it. The **?** next to the × opens the keyboard
+shortcuts page, and **About** at the bottom opens the version and project
+links; Esc, their × or a click outside goes back to Settings.
 "Max window size" only matters while "Resize window on browse / zoom" is on,
 and is dimmed otherwise. The scaling method is not in the panel: it is in the
 right-click menu and on keys 1-4.
@@ -92,12 +93,15 @@ right-click menu and on keys 1-4.
 
 | Setting | What it does |
 | --- | --- |
+| **Visual tab** | |
 | Theme | Dark or Light. |
 | Show info bar | The bar with the file name and details (also I). |
 | Info bar below the image | A solid strip under the image instead of floating over it. |
 | Info bar text size | 10-24 pt. |
+| Info bar position | Left, centre or right of the window, for the floating bar (dimmed when the bar is below the image or hidden). |
 | Playback controls | Frame buttons, seek bar and frame counter for animations. |
-| Resize window on browse / zoom | On: the window fits each image and grows or shrinks as you zoom. Off: the window only changes size when you resize it, and it reopens at the size you left it. |
+| **Behaviour tab** | |
+| Resize window on browse / zoom | Off (default): the window only changes size when you resize it, and it reopens at the size you left it. On: the window fits each image and grows or shrinks as you zoom. |
 | Max window size | The largest the window gets when it fits an image, in % of the screen. |
 | Maximize goes full screen | The maximize button (and Win+Up, the window menu, dragging to the top) goes straight to fullscreen, and the restore button goes back to a window. There is no plain maximized state. |
 | Only one window at a time | Opening another file shows it in the window that is already open instead of a new one. |
@@ -105,7 +109,8 @@ right-click menu and on keys 1-4.
 | Ask before deleting | Confirm before Delete moves a file to the Recycle Bin. |
 | Mouse wheel zoom step | How far one wheel notch or one zoom key press zooms. |
 | Set as default viewer | Registers QuickView Lite for its image types and opens Windows' Default apps page. .webm and .mp4 are only added to the "Open with" list, never made default. |
-| Edit settings file | Opens the INI file below in Notepad. |
+| Settings file | Opens the INI file below in Notepad. |
+| About | Version, project links and license. |
 
 ![The light theme](docs/screenshots/viewer-light.png)
 
@@ -113,6 +118,9 @@ right-click menu and on keys 1-4.
 
 Everything is stored in `QuickViewLite.ini`: next to the exe if a file with
 that name exists there (portable mode), otherwise in `%AppData%\QuickViewLite\`.
+The release zip comes with an empty `QuickViewLite.ini`, so it runs portable
+wherever you unzip it; delete that file to keep settings in `%AppData%` instead.
+A portable folder must be writable (not under Program Files) for settings to save.
 
 ```ini
 [View]
@@ -121,8 +129,9 @@ Scaling=Auto                ; Auto | Linear | Nearest | Cubic  (Nearest suits pi
 ShowInfoBar=1
 InfoBarFontSize=12          ; info bar text size in points
 InfoBarDocked=0             ; 1 = solid strip below the image instead of floating over it
+InfoBarAlign=Center         ; Left | Center | Right  (floating info bar)
 ShowPlaybackControls=1      ; animations: previous frame, play/pause, next frame, seek bar, frame counter
-ResizeWindowOnBrowseZoom=1  ; 0 = only you change the window size; it reopens at the size you left it
+ResizeWindowOnBrowseZoom=0  ; 1 = the window fits each image and follows the zoom; 0 = only you change its size
 WindowMaxSizePercent=80     ; largest window, in % of the screen, when it fits an image (needs the line above = 1)
 MaximizeIsFullscreen=0      ; 1 = maximize goes fullscreen and restore goes back to a window
 SingleWindow=0              ; 1 = opening another file shows it in the window already open

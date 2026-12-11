@@ -2162,6 +2162,7 @@ void FlushConfigSnapshotToDiskLocked(const AppConfig& cfg) {
     sec.AddBool(L"ShowInfoBar", cfg.ShowInfoBar);
     sec.AddFloat(L"InfoBarFontSize", cfg.InfoBarFontSize);
     sec.AddBool(L"InfoBarDocked", cfg.InfoBarDocked);
+    sec.AddString(L"InfoBarAlign", cfg.InfoBarAlign == 0 ? L"Left" : cfg.InfoBarAlign == 2 ? L"Right" : L"Center");
     sec.AddBool(L"ShowPlaybackControls", cfg.ShowPlaybackControls);
     sec.AddBool(L"ResizeWindowOnBrowseZoom", cfg.ResizeWindowOnBrowseZoom);
     sec.AddBool(L"IncludeWebm", cfg.IncludeWebm);
@@ -2301,9 +2302,13 @@ void LoadConfig() {
         g_config.Scaling = ScalingModeFromString(scaling.c_str());
         g_config.ShowInfoBar = GetPrivateProfileIntW(L"View", L"ShowInfoBar", 1, ini) != 0;
         g_config.InfoBarDocked = GetPrivateProfileIntW(L"View", L"InfoBarDocked", 0, ini) != 0;
+        {
+            const std::wstring align = ReadIniString(ini, L"View", L"InfoBarAlign", L"Center", 16);
+            g_config.InfoBarAlign = _wcsicmp(align.c_str(), L"Left") == 0 ? 0 : _wcsicmp(align.c_str(), L"Right") == 0 ? 2 : 1;
+        }
         g_config.ShowPlaybackControls = GetPrivateProfileIntW(L"View", L"ShowPlaybackControls", 1, ini) != 0;
         g_config.ResizeWindowOnBrowseZoom = GetPrivateProfileIntW(L"View", L"ResizeWindowOnBrowseZoom",
-            GetPrivateProfileIntW(L"View", L"ResizeWindowOnFileChange", 1, ini), ini) != 0; // old key name as fallback
+            GetPrivateProfileIntW(L"View", L"ResizeWindowOnFileChange", 0, ini), ini) != 0; // old key name as fallback
         g_config.IncludeWebm = GetPrivateProfileIntW(L"View", L"IncludeWebm", 0, ini) != 0;
         g_config.IncludeMp4 = GetPrivateProfileIntW(L"View", L"IncludeMp4", 0, ini) != 0;
         g_config.SingleWindow = GetPrivateProfileIntW(L"View", L"SingleWindow", 0, ini) != 0;
@@ -4497,6 +4502,12 @@ static void OpenSettingsPanel(HWND hwnd, bool open) {
 }
 
 // The keyboard shortcuts page sits on top of Settings; closing it goes back there.
+static void CloseSettingsSubPage() {
+    if (!g_uiRenderer) return;
+    g_uiRenderer->CloseSettingsSubPage();
+    RequestRepaint(PaintLayer::Static);
+}
+
 static void ShowKeyboardHelp(bool open) {
     if (!g_uiRenderer) return;
     g_uiRenderer->SetKeyHelpOpen(open);
@@ -4524,10 +4535,26 @@ static void ApplySettingsPanelClick(HWND hwnd, UIRenderer::SettingsHit hit) {
     bool themeOrFont = false;
     switch (hit.id) {
         case S::Close:
-            if (g_uiRenderer->IsKeyHelpOpen()) ShowKeyboardHelp(false); // back to Settings
+            if (g_uiRenderer->IsSettingsSubPageOpen()) CloseSettingsSubPage(); // back to Settings
             else OpenSettingsPanel(hwnd, false);
             return;
         case S::Help: ShowKeyboardHelp(true); return;
+        case S::About:
+            g_uiRenderer->SetAboutOpen(true);
+            RequestRepaint(PaintLayer::Static);
+            return;
+        case S::LinkProject:
+        case S::LinkUpstream:
+            if (const wchar_t* url = UIRenderer::AboutLinkUrl(hit.id)) ShellExecuteW(hwnd, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
+            return;
+        case S::TabVisual:
+        case S::TabBehaviour:
+            g_uiRenderer->SetSettingsTab(hit.id == S::TabVisual ? 0 : 1);
+            RequestRepaint(PaintLayer::Static);
+            return;
+        case S::InfoBarAlign:
+            g_config.InfoBarAlign = hit.dir > 0 ? hit.dir - 1 : (g_config.InfoBarAlign + 1) % 3;
+            break;
         case S::LightTheme: {
             const bool want = hit.dir < 0 ? false : hit.dir > 0 ? true : !g_config.LightTheme;
             if (want == g_config.LightTheme) return; // clicked the side already chosen
@@ -4583,7 +4610,7 @@ static bool HandleSettingsPanelMouse(HWND hwnd, UINT message, POINT pt) {
         case WM_LBUTTONDOWN:
         case WM_LBUTTONDBLCLK: // fast repeated clicks on a stepper
             if (hit.id == S::None) { // click outside closes (the shortcuts page first)
-                if (g_uiRenderer->IsKeyHelpOpen()) ShowKeyboardHelp(false);
+                if (g_uiRenderer->IsSettingsSubPageOpen()) CloseSettingsSubPage();
                 else OpenSettingsPanel(hwnd, false);
             }
             else ApplySettingsPanelClick(hwnd, hit);
@@ -5634,7 +5661,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         }
         if (g_uiRenderer && g_uiRenderer->IsSettingsOpen()) {
             if (vk == VK_ESCAPE) {
-                if (g_uiRenderer->IsKeyHelpOpen()) ShowKeyboardHelp(false);
+                if (g_uiRenderer->IsSettingsSubPageOpen()) CloseSettingsSubPage();
                 else OpenSettingsPanel(hwnd, false);
             }
             if (message == WM_SYSKEYDOWN) break; // keep Alt+F4

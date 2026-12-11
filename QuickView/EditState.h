@@ -275,7 +275,8 @@ struct AppConfig {
     bool ShowInfoBar = true;            // bottom info bar (toggle: I)
     float InfoBarFontSize = 12.0f;      // info bar text size in points (at 100% DPI)
     bool InfoBarDocked = false;         // info bar as a solid bottom frame below the image
-    bool ResizeWindowOnBrowseZoom = true; // window follows each image and zoom level (not in fullscreen/maximized)
+    int InfoBarAlign = 1;               // floating info bar: 0 left, 1 centre, 2 right
+    bool ResizeWindowOnBrowseZoom = false; // window follows each image and zoom level (not in fullscreen/maximized)
     bool IncludeWebm = false;           // folder lists include .webm (silent loops)
     bool MaximizeIsFullscreen = false;  // maximize means fullscreen; there is no plain maximized state
     bool SingleWindow = false;          // a second launch hands its file to the open window

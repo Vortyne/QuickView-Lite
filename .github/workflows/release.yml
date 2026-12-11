@@ -1,0 +1,124 @@
+name: Release
+
+# Every push to main builds QuickViewLite.exe and publishes it as a GitHub release:
+# one portable zip (exe, an empty QuickViewLite.ini, LICENSE), no installer.
+# The version is MAJOR.MINOR from QuickView/QuickView.rc plus this workflow's run
+# number as the third part (1.0 -> v1.0.12); it is stamped into the exe too, so
+# Properties and the About page show the same number as the release.
+on:
+  push:
+    branches: [main]
+    paths-ignore:            # documentation-only pushes do not make a release
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/workflows/project-automation.yml'
+      - '.github/workflows/stale.yml'
+  workflow_dispatch:         # run it by hand from the Actions tab
+
+permissions:
+  contents: write            # create the tag and the release
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false  # let each release finish; later pushes queue
+
+jobs:
+  release:
+    runs-on: windows-2025-vs2026
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-archives
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0       # full history and tags, for the release notes
+
+      - name: Set up the MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Work out the version
+        id: version
+        shell: pwsh
+        run: |
+          $rc = 'QuickView/QuickView.rc'
+          $text = Get-Content $rc -Raw
+          if ($text -notmatch 'FILEVERSION\s+(\d+),(\d+),\d+,\d+') { throw "No FILEVERSION in $rc" }
+          $major = $Matches[1]; $minor = $Matches[2]; $build = '${{ github.run_number }}'
+          $text = $text -replace 'FILEVERSION\s+\d+,\d+,\d+,\d+', "FILEVERSION $major,$minor,$build,0"
+          $text = $text -replace 'PRODUCTVERSION\s+\d+,\d+,\d+,\d+', "PRODUCTVERSION $major,$minor,$build,0"
+          $text = $text -replace '(VALUE "(File|Product)Version", )"[^"]*"', "`$1`"$major.$minor.$build.0`""
+          Set-Content $rc $text -NoNewline
+          "version=$major.$minor.$build" >> $env:GITHUB_OUTPUT
+          "tag=v$major.$minor.$build" >> $env:GITHUB_OUTPUT
+          "vcpkg=$(git rev-parse HEAD:third_party/vcpkg)" >> $env:GITHUB_OUTPUT   # pinned vcpkg commit, for the cache key
+          Write-Host "Version $major.$minor.$build"
+
+      - name: Restore the vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: vcpkg-archives
+          key: vcpkg-x64-windows-static-${{ steps.version.outputs.vcpkg }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-x64-windows-static-
+
+      - name: Bootstrap vcpkg
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          if (-not (Test-Path third_party/vcpkg/vcpkg.exe)) { & third_party/vcpkg/bootstrap-vcpkg.bat -disableMetrics }
+
+      - name: Configure (installs the vcpkg dependencies)
+        run: cmake --preset Release
+
+      - name: Build
+        run: cmake --build --preset Release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $exe = 'out/build/Release/QuickViewLite.exe'
+          if (-not (Test-Path $exe)) { throw "$exe was not built" }
+          $stamped = [System.Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $exe)).ProductVersion
+          Write-Host "Exe version: $stamped"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          # Portable: an (empty) QuickViewLite.ini next to the exe makes the app keep
+          # its settings there instead of in %AppData%. The app fills it in on first save.
+          New-Item -ItemType File -Force QuickViewLite.ini | Out-Null
+          $zip = "dist/QuickViewLite-${{ steps.version.outputs.tag }}-x64.zip"
+          Compress-Archive -Path $exe, QuickViewLite.ini, LICENSE -DestinationPath $zip -Force
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Write the release notes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Commits since this repository's latest release; the last 10 for the first one.
+          # (Tags inherited from the original QuickView are not releases here, so they are ignored.)
+          $prev = gh release view --repo '${{ github.repository }}' --json tagName --jq .tagName 2>$null
+          if ($LASTEXITCODE -ne 0) { $prev = $null }
+          $log = if ($prev) { @(git log "$prev..HEAD" --no-merges --pretty=format:'- %s (%h)') }
+                 else { @(git log -n 10 --no-merges --pretty=format:'- %s (%h)') }
+          $notes = @('## Changes', '') + $log + @('', 'Download the zip, extract it and run `QuickViewLite.exe`. Windows 10/11 x64.')
+          if ($prev) { $notes += @('', "**Full list:** https://github.com/${{ github.repository }}/compare/$prev...${{ steps.version.outputs.tag }}") }
+          $notes -join "`n" | Set-Content notes.md
+          $global:LASTEXITCODE = 0   # "no previous tag" is not a failure
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ steps.version.outputs.tag }}'
+          git rev-parse -q --verify "refs/tags/$tag" | Out-Null
+          if ($LASTEXITCODE -eq 0) { throw "Tag $tag already exists; raise the version in QuickView/QuickView.rc or delete the tag." }
+          $global:LASTEXITCODE = 0
+          gh release create $tag dist/*.zip `
+            --target '${{ github.sha }}' `
+            --title 'QuickView Lite ${{ steps.version.outputs.version }}' `
+            --notes-file notes.md
