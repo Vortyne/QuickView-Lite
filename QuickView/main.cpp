@@ -4539,6 +4539,12 @@ static void ApplySettingsPanelClick(HWND hwnd, UIRenderer::SettingsHit hit) {
             else OpenSettingsPanel(hwnd, false);
             return;
         case S::Help: ShowKeyboardHelp(true); return;
+        case S::ReportBug:
+            if (MessageBoxW(hwnd, L"Open a new issue on GitHub to report a bug?\n\nThis opens your web browser.",
+                            L"Report a bug", MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON1) == IDOK) {
+                ShellExecuteW(hwnd, L"open", L"https://github.com/Vortyne/QuickView-Lite/issues/new", nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            return;
         case S::About:
             g_uiRenderer->SetAboutOpen(true);
             RequestRepaint(PaintLayer::Static);

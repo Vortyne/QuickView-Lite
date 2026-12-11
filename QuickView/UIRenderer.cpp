@@ -990,6 +990,7 @@ UIRenderer::SettingsGeometry UIRenderer::GetSettingsGeometry() const {
     g.panel = D2D1::RectF(left, top, left + w, top + h);
     g.close = D2D1::RectF(g.panel.right - 44.0f * u, top + 8.0f * u, g.panel.right - 12.0f * u, top + 40.0f * u);
     g.help = D2D1::RectF(g.close.left - 36.0f * u, g.close.top, g.close.left - 4.0f * u, g.close.bottom);
+    g.bug = D2D1::RectF(g.help.left - 36.0f * u, g.close.top, g.help.left - 4.0f * u, g.close.bottom);
 
     // Tab strip under the title.
     const float tabTop = top + headerH * u;
@@ -1089,6 +1090,7 @@ UIRenderer::SettingsHit UIRenderer::HitTestSettings(float x, float y) const {
     hit.id = SettingId::Panel;
     if (InRect(g.close, x, y)) { hit.id = SettingId::Close; return hit; }
     if (InRect(g.help, x, y)) { hit.id = SettingId::Help; return hit; }
+    if (InRect(g.bug, x, y)) { hit.id = SettingId::ReportBug; return hit; }
     if (InRect(g.tabVisual, x, y)) { hit.id = SettingId::TabVisual; return hit; }
     if (InRect(g.tabBehaviour, x, y)) { hit.id = SettingId::TabBehaviour; return hit; }
     if (InRect(g.btnDefault, x, y)) { hit.id = SettingId::DefaultViewer; return hit; }
@@ -1191,6 +1193,23 @@ void UIRenderer::DrawSettingsPanel(ID2D1DeviceContext* dc) {
             qFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             qFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             dc->DrawText(L"?", 1, qFmt.Get(), D2D1::RectF(cx - r, cy - r - 0.5f * u, cx + r, cy + r - 0.5f * u), text.Get());
+        }
+    }
+
+    // Report a bug (a small beetle: head, body with a centre line, six legs, two feelers)
+    if (m_settingsHover.id == SettingId::ReportBug) dc->FillRoundedRectangle(D2D1::RoundedRect(g.bug, 6.0f * u, 6.0f * u), hover.Get());
+    {
+        const float cx = (g.bug.left + g.bug.right) * 0.5f, cy = (g.bug.top + g.bug.bottom) * 0.5f + 1.0f * u;
+        const float sw = 1.4f * u;
+        auto P = [&](float x, float y) { return D2D1::Point2F(cx + x * u, cy + y * u); };
+        dc->DrawEllipse(D2D1::Ellipse(P(0, 1.5f), 4.8f * u, 6.0f * u), text.Get(), sw);
+        dc->DrawEllipse(D2D1::Ellipse(P(0, -6.3f), 2.5f * u, 2.1f * u), text.Get(), sw);
+        dc->DrawLine(P(0, -4.5f), P(0, 7.5f), text.Get(), sw * 0.8f);
+        for (float side : { -1.0f, 1.0f }) {
+            dc->DrawLine(P(side * 4.4f, -1.5f), P(side * 8.3f, -3.8f), text.Get(), sw);
+            dc->DrawLine(P(side * 4.8f, 2.0f), P(side * 8.8f, 2.0f), text.Get(), sw);
+            dc->DrawLine(P(side * 4.0f, 5.5f), P(side * 7.8f, 8.3f), text.Get(), sw);
+            dc->DrawLine(P(side * 1.4f, -8.0f), P(side * 3.4f, -10.6f), text.Get(), sw);
         }
     }
 

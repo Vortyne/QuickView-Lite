@@ -83,7 +83,7 @@ public:
     // In-app settings panel (floating, centred, modal over the viewer).
     enum class SettingId { None, Panel, Close, LightTheme, ShowInfoBar, DockInfoBar, InfoBarFont, InfoBarAlign,
                            Playback, ResizeWindow, MaximizeFullscreen, SingleWindow, IncludeWebm, IncludeMp4, ConfirmDelete, WindowSize, WheelStep,
-                           DefaultViewer, EditIni, About, Help, TabVisual, TabBehaviour, LinkProject, LinkUpstream };
+                           DefaultViewer, EditIni, About, Help, TabVisual, TabBehaviour, LinkProject, LinkUpstream, ReportBug };
     struct SettingsHit { SettingId id = SettingId::None; int dir = 0; }; // dir: -1 / +1 on stepper arrows
     void SetSettingsOpen(bool open) { m_settingsOpen = open; m_keyHelpOpen = false; m_aboutOpen = false; m_settingsHover = {}; }
     // Keyboard shortcuts page, opened from the settings panel's "?" button.
@@ -169,7 +169,7 @@ private:
     };
     struct SettingsGeometry {
         float k = 1.0f; // shrink factor when the window is small
-        D2D1_RECT_F panel{}, close{}, help{}, tabVisual{}, tabBehaviour{}, btnDefault{}, btnIni{}, btnAbout{};
+        D2D1_RECT_F panel{}, close{}, help{}, bug{}, tabVisual{}, tabBehaviour{}, btnDefault{}, btnIni{}, btnAbout{};
         float tabLine = 0.0f; // bottom edge of the tab strip
         std::vector<SettingsRowRect> rows;
     };

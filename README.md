@@ -83,7 +83,8 @@ Properties, Rename, Delete, the scaling method, Fullscreen, Settings and Exit.
 Settings in the right-click menu opens a panel in the middle of the viewer.
 It has two tabs, Visual and Behaviour. Changes apply and save at once; Esc,
 the × or a click outside closes it. The **?** next to the × opens the keyboard
-shortcuts page, and **About** at the bottom opens the version and project
+shortcuts page, the bug icon beside it asks before opening a new GitHub issue
+to report a bug, and **About** at the bottom opens the version and project
 links; Esc, their × or a click outside goes back to Settings.
 "Max window size" only matters while "Resize window on browse / zoom" is on,
 and is dimmed otherwise. The scaling method is not in the panel: it is in the
