@@ -2383,21 +2383,19 @@ void UIRenderer::DrawWindowControls(ID2D1DeviceContext* dc, HWND hwnd) {
     float yOffset = 0.0f;
     GetMaximizedWindowPaddings(hwnd, m_isFullscreen, xOffset, yOffset);
     
-    // Designer Dynamic Island Margins & Padding
-    float marginX = 4.0f * s; // Extremely close to the edge
-    float marginY = 4.0f * s;
+    // The bar sits flush in the top-right corner (honouring the hidden border of a
+    // maximized window), so the mouse can be thrown into the corner or against the
+    // top edge and still land on a button.
     float padX = 2.0f * s;
     float padY = 2.0f * s;
-    
-    // Position buttons honoring the window border (xOffset/yOffset)
-    float rightEdge = (float)m_width - xOffset - marginX - padX;
-    float topEdge = yOffset + marginY + padY;
+    float rightEdge = (float)m_width - xOffset - padX;
+    float topEdge = yOffset + padY;
 
     D2D1_RECT_F closeRect = D2D1::RectF(rightEdge - btnW, topEdge, rightEdge, btnH + topEdge);
     D2D1_RECT_F maxRect = D2D1::RectF(rightEdge - btnW * 2, topEdge, rightEdge - btnW, btnH + topEdge);
     D2D1_RECT_F minRect = D2D1::RectF(rightEdge - btnW * 3, topEdge, rightEdge - btnW * 2, btnH + topEdge);
     
-    // True Pill Shape (Perfect semicircles on ends)
+    // Square against the top and right edges, rounded only at the bottom-left.
     D2D1_RECT_F capsuleRect = D2D1::RectF(
         minRect.left - padX,
         minRect.top - padY,
@@ -2427,13 +2425,29 @@ void UIRenderer::DrawWindowControls(ID2D1DeviceContext* dc, HWND hwnd) {
         ComPtr<ID2D1SolidColorBrush> bgBrush;
         const D2D1_COLOR_F bg = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 0.85f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 0.85f);
         dc->CreateSolidColorBrush(bg, &bgBrush);
-        if (bgBrush) dc->FillRoundedRectangle(D2D1::RoundedRect(capsuleRect, cornerRadius, cornerRadius), bgBrush.Get());
+        ComPtr<ID2D1Factory> factory;
+        dc->GetFactory(&factory);
+        ComPtr<ID2D1PathGeometry> geo;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (bgBrush && factory && SUCCEEDED(factory->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+            const D2D1_RECT_F& c = capsuleRect;
+            sink->BeginFigure(D2D1::Point2F(c.left, c.top), D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddLine(D2D1::Point2F(c.right, c.top));
+            sink->AddLine(D2D1::Point2F(c.right, c.bottom));
+            sink->AddLine(D2D1::Point2F(c.left + cornerRadius, c.bottom));
+            sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(c.left, c.bottom - cornerRadius), D2D1::SizeF(cornerRadius, cornerRadius),
+                                          0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            dc->FillGeometry(geo.Get(), bgBrush.Get());
+        }
     }
 
-    // [NEW] Cache hit rects for HitTestWindowControls
-    m_winCloseRect = closeRect;
-    m_winMaxRect = maxRect;
-    m_winMinRect = minRect;
+    // Click areas run to the window's top edge (and, for Close, its right edge), and
+    // cover the bar's padding, so there is no dead strip above or beside the buttons.
+    m_winCloseRect = D2D1::RectF(closeRect.left, 0.0f, (float)m_width, capsuleRect.bottom);
+    m_winMaxRect = D2D1::RectF(maxRect.left, 0.0f, maxRect.right, capsuleRect.bottom);
+    m_winMinRect = D2D1::RectF(capsuleRect.left, 0.0f, minRect.right, capsuleRect.bottom);
     
     // Hover backgrounds (Glow / Halo Effect)
     auto DrawHover = [&](const D2D1_RECT_F& r, D2D1_COLOR_F color) {
@@ -2539,9 +2553,8 @@ float UIRenderer::GetWindowControlsWidth() const {
         GetMaximizedWindowPaddings(g_mainHwnd, m_isFullscreen, xOffset, yOffset);
     }
 
-    float marginX = 4.0f * s;
     float padX = 2.0f * s;
-    float rightEdge = (float)m_width - xOffset - marginX - padX;
+    float rightEdge = (float)m_width - xOffset - padX;
     float capsuleLeft = rightEdge - btnW * 3 - padX;
     
     float controlsWidth = (float)m_width - capsuleLeft;

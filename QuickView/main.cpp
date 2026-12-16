@@ -5249,6 +5249,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
         RECT rc; GetWindowRect(hwnd, &rc);
         const int border = 8;
+        // The window buttons sit flush in the top-right corner: over them, a click is a
+        // button press rather than a resize, except in the corner square itself.
+        {
+            POINT cp = pt;
+            ScreenToClient(hwnd, &cp);
+            const bool inCorner = pt.y < rc.top + border && pt.x > rc.right - border;
+            if (!inCorner && HitTestWindowControlButton(cp) != -1) return HTCLIENT;
+        }
         if (pt.y < rc.top + border) {
             if (pt.x < rc.left + border) return HTTOPLEFT;
             if (pt.x > rc.right - border) return HTTOPRIGHT;
